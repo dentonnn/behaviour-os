@@ -192,3 +192,56 @@ def test_doubling_is_bounded_and_void_preserves_it(tmp_path):
     engine.check_in(local_date="2026-11-21", steps=10_000, request_id="d4")
     clock.set(at(2026, 11, 22, 0, 1))
     assert engine.status("2026-11-22")["goal"]["principal_wei"] == "100"
+
+
+def test_request_ids_replay_identically_and_conflict_on_reuse(tmp_path):
+    clock = MutableClock(at(2026, 11, 18, 10, 0))
+    coros = FakeCorosPort()
+    engine = make_engine(tmp_path, clock, coros)
+
+    first = engine.set_target(target=10_000, base_stake_wei=100, request_id="req-1")
+    replay = engine.set_target(target=10_000, base_stake_wei=100, request_id="req-1")
+    assert replay == first
+
+    with pytest.raises(DomainError) as raised:
+        engine.set_target(target=11_000, base_stake_wei=100, request_id="req-1")
+    assert raised.value.code == "REQUEST_ID_CONFLICT"
+
+    with pytest.raises(DomainError) as raised:
+        engine.check_in(
+            local_date="2026-11-18", steps=500, request_id="req-1"
+        )
+    assert raised.value.code == "REQUEST_ID_CONFLICT"
+
+    manual = engine.check_in(
+        local_date="2026-11-18", steps=8_000, request_id="checkin-1"
+    )
+    coros.readings.append(
+        ObservationInput(
+            source="COROS",
+            local_date=date(2026, 11, 18),
+            steps=20_000,
+            received_at=at(2026, 11, 18, 11, 0),
+            external_id="coros-late",
+        )
+    )
+    engine.check(refresh=True)
+    replayed_manual = engine.check_in(
+        local_date="2026-11-18", steps=8_000, request_id="checkin-1"
+    )
+    assert replayed_manual == manual
+    assert replayed_manual["eligible_for_selection"] is True
+
+    restarted = make_engine(tmp_path, clock, coros)
+    assert (
+        restarted.set_target(
+            target=10_000, base_stake_wei=100, request_id="req-1"
+        )
+        == first
+    )
+    assert (
+        restarted.check_in(
+            local_date="2026-11-18", steps=8_000, request_id="checkin-1"
+        )
+        == manual
+    )
