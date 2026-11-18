@@ -302,3 +302,78 @@ def test_late_backfill_is_visible_without_changing_frozen_outcome(tmp_path):
     assert record["observations"][0]["source"] == "COROS"
     assert record["observations"][0]["late"] is True
     assert record["selected_observation"] is None
+
+
+def test_manual_corrections_append_and_latest_before_cutoff_wins(tmp_path):
+    clock = MutableClock(at(2026, 11, 18, 10, 0))
+    engine = make_engine(tmp_path, clock)
+    engine.set_target(target=10_000, base_stake_wei=100, request_id="setup")
+
+    engine.check_in(local_date="2026-11-18", steps=5_000, request_id="c1")
+    engine.check_in(local_date="2026-11-18", steps=7_000, request_id="c2")
+
+    assert engine.check()["steps"] == 7_000
+    record = engine.history("2026-11-18", "2026-11-18")["records"][0]
+    assert [o["steps"] for o in record["observations"]] == [5_000, 7_000]
+    assert [o["selected"] for o in record["observations"]] == [False, True]
+
+
+def test_check_in_rejects_non_today_invalid_steps_and_post_cutoff(tmp_path):
+    clock = MutableClock(at(2026, 11, 18, 10, 0))
+    engine = make_engine(tmp_path, clock)
+    engine.set_target(target=10_000, base_stake_wei=100, request_id="setup")
+
+    with pytest.raises(DomainError) as raised:
+        engine.check_in(local_date="2026-11-17", steps=100, request_id="c1")
+    assert raised.value.code == "DATE_NOT_TODAY"
+
+    for bad in (-1, 1.5, True):
+        with pytest.raises(DomainError) as raised:
+            engine.check_in(local_date="2026-11-18", steps=bad, request_id="c2")
+        assert raised.value.code == "INVALID_STEPS"
+
+    clock.set(at(2026, 11, 19, 0, 0))
+    with pytest.raises(DomainError) as raised:
+        engine.check_in(local_date="2026-11-18", steps=100, request_id="c3")
+    assert raised.value.code == "DATE_NOT_TODAY"
+
+
+def test_refresh_failure_is_explicit_and_never_invents_zero(tmp_path):
+    clock = MutableClock(at(2026, 11, 18, 10, 0))
+    coros = FakeCorosPort()
+    engine = make_engine(tmp_path, clock, coros)
+    engine.set_target(target=10_000, base_stake_wei=100, request_id="setup")
+    coros.fail = True
+
+    result = engine.check(refresh=True)
+
+    assert result["connectivity"]["state"] == "DEGRADED"
+    assert "timeout" in result["connectivity"]["reason"]
+    assert result["steps"] is None
+    assert result["gap"] is None
+
+
+def test_invalid_coros_reading_does_not_block_manual_fallback(tmp_path):
+    clock = MutableClock(at(2026, 11, 18, 10, 0))
+    coros = FakeCorosPort()
+    engine = make_engine(tmp_path, clock, coros)
+    engine.set_target(target=10_000, base_stake_wei=100, request_id="setup")
+    coros.readings.append(
+        ObservationInput(
+            source="COROS",
+            local_date=date(2026, 11, 18),
+            steps=15_000,
+            received_at=at(2026, 11, 18, 9, 0),
+            validation_status="INVALID",
+            external_id="bad-coros",
+        )
+    )
+    engine.check(refresh=True)
+
+    manual = engine.check_in(
+        local_date="2026-11-18", steps=8_000, request_id="c1"
+    )
+
+    assert manual["eligible_for_selection"] is True
+    assert engine.check()["source"] == "MANUAL"
+    assert engine.check()["steps"] == 8_000
