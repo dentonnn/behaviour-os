@@ -437,3 +437,21 @@ def test_cumulative_coros_snapshots_are_never_summed(tmp_path):
     record = engine.history("2026-11-18", "2026-11-18")["records"][0]
     assert [o["steps"] for o in record["observations"]] == [9_000, 12_000]
     assert record["selected_observation"]["steps"] == 12_000
+
+
+@pytest.mark.parametrize("bad_date", ["not-a-date", "2026-13-01", "18/11/2026"])
+def test_malformed_dates_are_typed_domain_errors(tmp_path, bad_date):
+    engine = make_engine(tmp_path, MutableClock(at(2026, 11, 18, 10, 0)))
+    engine.set_target(target=10_000, base_stake_wei=100, request_id="setup")
+
+    with pytest.raises(DomainError) as raised:
+        engine.status(bad_date)
+    assert raised.value.code == "INVALID_DATE"
+
+    with pytest.raises(DomainError) as raised:
+        engine.check_in(local_date=bad_date, steps=100, request_id="c1")
+    assert raised.value.code == "INVALID_DATE"
+
+    with pytest.raises(DomainError) as raised:
+        engine.history(bad_date, "2026-11-18")
+    assert raised.value.code == "INVALID_DATE"

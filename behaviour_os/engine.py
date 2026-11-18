@@ -44,6 +44,13 @@ class Engine:
     def _today(self) -> date:
         return local_date_of(self.clock.now())
 
+    @staticmethod
+    def _local_date(value: str) -> date:
+        try:
+            return parse_date(value)
+        except (TypeError, ValueError) as exc:
+            raise DomainError("INVALID_DATE", f"not a valid ISO local date: {value!r}") from exc
+
     def _replay_or_conflict(
         self, conn, request_id: str, tool: str, payload: dict[str, Any]
     ) -> dict[str, Any] | None:
@@ -220,7 +227,6 @@ class Engine:
             " WHERE source = ? AND local_date = ? AND validation_status = 'VALID'"
             "   AND steps >= 0"
         )
-        params: list[Any] = []
         if cutoff is not None:
             sql += " AND received_at < ?"
         sql += " ORDER BY received_at DESC, id DESC LIMIT 1"
@@ -320,7 +326,7 @@ class Engine:
     def check_in(
         self, local_date: str, steps: int, request_id: str
     ) -> dict[str, Any]:
-        day = parse_date(local_date)
+        day = self._local_date(local_date)
         if isinstance(steps, bool) or not isinstance(steps, int):
             raise DomainError("INVALID_STEPS", "steps must be an integer")
         if steps < 0:
@@ -429,9 +435,9 @@ class Engine:
                 "connectivity": connectivity,
                 "coverage": self._coverage(today),
                 "next_action": (
-                    "Keep moving; the cutoff is local midnight."
-                    if gap
-                    else "Submit a manual check-in before local midnight."
+                    "Target reached; the result freezes at local midnight."
+                    if gap == 0
+                    else "Keep moving, or submit a manual check-in before local midnight."
                 ),
             }
 
@@ -442,8 +448,8 @@ class Engine:
         cursor: str | None = None,
         page_size: int = 50,
     ) -> dict[str, Any]:
-        start = parse_date(from_date)
-        end = parse_date(to_date)
+        start = self._local_date(from_date)
+        end = self._local_date(to_date)
         if start > end:
             raise DomainError("INVALID_RANGE", "from_date must not be after to_date")
         if isinstance(page_size, bool) or not isinstance(page_size, int):
@@ -643,7 +649,7 @@ class Engine:
             if self._latest_config(conn) is None:
                 raise DomainError("SETUP_REQUIRED", "set_target has not configured the service")
             self._advance(conn)
-            day = self._today() if local_date is None else parse_date(local_date)
+            day = self._today() if local_date is None else self._local_date(local_date)
             commitment = conn.execute(
                 "SELECT * FROM commitments WHERE local_date = ?", (iso_date(day),)
             ).fetchone()
