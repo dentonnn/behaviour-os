@@ -1,4 +1,6 @@
-from tests.support import MutableClock, at, make_engine
+from datetime import date
+
+from tests.support import FakeCorosPort, MutableClock, at, make_engine
 
 
 def test_initial_set_target_opens_today_and_status_reports_unfunded(tmp_path):
@@ -92,3 +94,44 @@ def test_later_config_change_applies_next_day_and_cannot_replace_today(tmp_path)
     assert tomorrow["effective_date"] == "2026-11-19"
     assert tomorrow["goal"]["target"] == 12_000
     assert tomorrow["goal"]["base_stake_wei"] == "200"
+
+
+from behaviour_os.models import ObservationInput
+
+
+def test_manual_check_in_records_and_coros_reading_takes_precedence(tmp_path):
+    clock = MutableClock(at(2026, 11, 18, 10, 0))
+    coros = FakeCorosPort()
+    engine = make_engine(tmp_path, clock, coros)
+    engine.set_target(target=10_000, base_stake_wei=100, request_id="req-1")
+
+    manual = engine.check_in(
+        local_date="2026-11-18", steps=8_000, request_id="checkin-1"
+    )
+
+    assert manual["ok"] is True
+    assert manual["source"] == "MANUAL"
+    assert manual["eligible_for_selection"] is True
+    assert engine.check()["steps"] == 8_000
+
+    coros.readings.append(
+        ObservationInput(
+            source="COROS",
+            local_date=date(2026, 11, 18),
+            steps=9_000,
+            received_at=at(2026, 11, 18, 10, 30),
+            external_id="coros-2026-11-18",
+        )
+    )
+    refreshed = engine.check(refresh=True)
+
+    assert refreshed["steps"] == 9_000
+    assert refreshed["source"] == "COROS"
+    assert refreshed["gap"] == 1_000
+
+    later_manual = engine.check_in(
+        local_date="2026-11-18", steps=9_500, request_id="checkin-2"
+    )
+    assert later_manual["eligible_for_selection"] is False
+    assert later_manual["precedence"]["coros_available"] is True
+    assert engine.check()["steps"] == 9_000

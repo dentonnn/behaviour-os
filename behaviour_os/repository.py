@@ -29,6 +29,22 @@ CREATE TABLE IF NOT EXISTS commitments (
     opened_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS observations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    source TEXT NOT NULL CHECK (source IN ('COROS', 'MANUAL')),
+    local_date TEXT NOT NULL,
+    steps INTEGER NOT NULL CHECK (steps >= 0),
+    received_at TEXT NOT NULL,
+    validation_status TEXT NOT NULL,
+    source_timestamp TEXT,
+    fixture_version TEXT,
+    external_id TEXT
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS observations_external
+    ON observations(source, external_id)
+    WHERE external_id IS NOT NULL;
+
 CREATE TABLE IF NOT EXISTS request_log (
     request_id TEXT PRIMARY KEY,
     tool TEXT NOT NULL,

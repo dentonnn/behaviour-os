@@ -5,13 +5,15 @@ from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
 
-from behaviour_os.errors import DomainError
+from behaviour_os.errors import CorosUnavailable, DomainError
+from behaviour_os.models import ObservationInput
 from behaviour_os.repository import SQLiteRepository
 from behaviour_os.timeutil import (
-    HKT,
     SERVICE_TIMEZONE,
+    cutoff_at,
     iso_date,
     local_date_of,
+    parse_date,
     utc_iso,
 )
 
@@ -178,6 +180,174 @@ class Engine:
             }
             self._record_request(conn, request_id, "set_target", payload, response)
             return response
+
+    def _insert_observation(self, conn, observation: ObservationInput) -> None:
+        conn.execute(
+            "INSERT OR IGNORE INTO observations"
+            " (source, local_date, steps, received_at, validation_status,"
+            "  source_timestamp, fixture_version, external_id)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                observation.source,
+                iso_date(observation.local_date),
+                observation.steps,
+                utc_iso(observation.received_at),
+                observation.validation_status,
+                (
+                    utc_iso(observation.source_timestamp)
+                    if observation.source_timestamp is not None
+                    else None
+                ),
+                observation.fixture_version,
+                observation.external_id,
+            ),
+        )
+
+    def _select_observation(self, conn, day: date, cutoff: str | None = None):
+        sql = (
+            "SELECT * FROM observations"
+            " WHERE source = ? AND local_date = ? AND validation_status = 'VALID'"
+            "   AND steps >= 0"
+        )
+        params: list[Any] = []
+        if cutoff is not None:
+            sql += " AND received_at < ?"
+        sql += " ORDER BY received_at DESC, id DESC LIMIT 1"
+        for source in ("COROS", "MANUAL"):
+            args = [source, iso_date(day)]
+            if cutoff is not None:
+                args.append(cutoff)
+            row = conn.execute(sql, args).fetchone()
+            if row is not None:
+                return row
+        return None
+
+    def _coverage(self, day: date) -> dict[str, Any]:
+        state = self.chain.funding_coverage(iso_date(day))
+        return {
+            "state": state,
+            "principal_wei": "0",
+            "note": "No funding tool exists in this slice; coverage is UNFUNDED.",
+        }
+
+    def check_in(
+        self, local_date: str, steps: int, request_id: str
+    ) -> dict[str, Any]:
+        day = parse_date(local_date)
+        if isinstance(steps, bool) or not isinstance(steps, int):
+            raise DomainError("INVALID_STEPS", "steps must be an integer")
+        if steps < 0:
+            raise DomainError("INVALID_STEPS", "steps must be nonnegative")
+        payload = {"local_date": iso_date(day), "steps": steps}
+
+        with self.repo.transaction() as conn:
+            replayed = self._replay_or_conflict(conn, request_id, "check_in", payload)
+            if replayed is not None:
+                return replayed
+            if self._latest_config(conn) is None:
+                raise DomainError("SETUP_REQUIRED", "set_target has not configured the service")
+            today = self._today()
+            if day != today:
+                raise DomainError(
+                    "DATE_NOT_TODAY",
+                    "manual check-in is restricted to today's local date",
+                )
+            self._open_commitment(conn, today, self._config_for(conn, today))
+            received_at = self.clock.now()
+            if received_at >= cutoff_at(day):
+                raise DomainError(
+                    "AFTER_CUTOFF", "the cutoff for this local date has passed"
+                )
+            self._insert_observation(
+                conn,
+                ObservationInput(
+                    source="MANUAL",
+                    local_date=day,
+                    steps=steps,
+                    received_at=received_at,
+                ),
+            )
+            coros_available = (
+                conn.execute(
+                    "SELECT 1 FROM observations WHERE source = 'COROS'"
+                    " AND local_date = ? AND validation_status = 'VALID' AND steps >= 0"
+                    " LIMIT 1",
+                    (iso_date(day),),
+                ).fetchone()
+                is not None
+            )
+            response = {
+                "ok": True,
+                "effective_date": iso_date(day),
+                "received_at": utc_iso(received_at),
+                "source": "MANUAL",
+                "steps": steps,
+                "eligible_for_selection": not coros_available,
+                "precedence": {
+                    "coros_available": coros_available,
+                    "explanation": (
+                        "A usable COROS observation takes precedence over manual input."
+                        if coros_available
+                        else "No usable COROS observation; the manual check-in is eligible."
+                    ),
+                },
+                "coverage": self._coverage(day),
+                "next_action": "Check in again before midnight to correct the count.",
+            }
+            self._record_request(conn, request_id, "check_in", payload, response)
+            return response
+
+    def check(self, refresh: bool = False) -> dict[str, Any]:
+        today = self._today()
+        connectivity: dict[str, Any] = {
+            "state": "CONNECTED",
+            "last_fetch_at": None,
+            "reason": None,
+        }
+        fetched: list[ObservationInput] = []
+        if refresh:
+            try:
+                fetched = list(self.coros.fetch_daily_observations(days=7))
+            except CorosUnavailable as exc:
+                connectivity = {
+                    "state": "DEGRADED",
+                    "last_fetch_at": None,
+                    "reason": str(exc),
+                }
+            else:
+                connectivity["last_fetch_at"] = utc_iso(self.clock.now())
+
+        with self.repo.transaction() as conn:
+            if self._latest_config(conn) is None:
+                raise DomainError("SETUP_REQUIRED", "set_target has not configured the service")
+            self._open_commitment(conn, today, self._config_for(conn, today))
+            for observation in fetched:
+                if observation.local_date == today:
+                    self._insert_observation(conn, observation)
+            commitment = conn.execute(
+                "SELECT * FROM commitments WHERE local_date = ?", (iso_date(today),)
+            ).fetchone()
+            selected = self._select_observation(conn, today)
+            steps = selected["steps"] if selected is not None else None
+            source = selected["source"] if selected is not None else None
+            gap = max(commitment["target"] - steps, 0) if steps is not None else None
+            return {
+                "ok": True,
+                "effective_date": iso_date(today),
+                "steps": steps,
+                "source": source,
+                "freshness": selected["received_at"] if selected is not None else None,
+                "target": commitment["target"],
+                "gap": gap,
+                "cutoff": utc_iso(cutoff_at(today)),
+                "connectivity": connectivity,
+                "coverage": self._coverage(today),
+                "next_action": (
+                    "Keep moving; the cutoff is local midnight."
+                    if gap
+                    else "Submit a manual check-in before local midnight."
+                ),
+            }
 
     def status(self, local_date: str | None = None) -> dict[str, Any]:
         with self.repo.transaction() as conn:
