@@ -9,6 +9,7 @@ description = "Behaviour OS deterministic daily-loop engine and local MCP servic
 requires-python = ">=3.11"
 dependencies = [
     "mcp==2.3.0",
+    "pydantic>=2,<3",
 ]
 
 [project.optional-dependencies]

@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
 from mcp.server.mcpserver import MCPServer
+from pydantic import Field
 
 from behaviour_os.engine import Engine
 from behaviour_os.errors import DomainError
@@ -16,6 +17,11 @@ from behaviour_os.ports import (
     StaticChainPort,
     SystemClock,
 )
+
+
+# Strict at the MCP boundary: lax pydantic coercion turns booleans into 0/1 before the
+# engine's integer validation can see them, so the schema must refuse them outright.
+StrictInt = Annotated[int, Field(strict=True)]
 
 
 def build_server(engine: Engine) -> MCPServer:
@@ -32,7 +38,7 @@ def build_server(engine: Engine) -> MCPServer:
 
     @server.tool(structured_output=True)
     def set_target(
-        target: int, request_id: str, base_stake_wei: int | None = None
+        target: StrictInt, request_id: str, base_stake_wei: StrictInt | None = None
     ) -> dict[str, Any]:
         """Configure the daily steps target and integer-wei base stake."""
         return guarded(
@@ -44,7 +50,7 @@ def build_server(engine: Engine) -> MCPServer:
         )
 
     @server.tool(structured_output=True)
-    def check_in(local_date: str, steps: int, request_id: str) -> dict[str, Any]:
+    def check_in(local_date: str, steps: StrictInt, request_id: str) -> dict[str, Any]:
         """Record a manual fallback steps check-in for today."""
         return guarded(
             lambda: engine.check_in(
@@ -67,7 +73,7 @@ def build_server(engine: Engine) -> MCPServer:
         from_date: str,
         to_date: str,
         cursor: str | None = None,
-        page_size: int = 50,
+        page_size: StrictInt = 50,
     ) -> dict[str, Any]:
         """Page through commitments, observations and frozen outcomes."""
         return guarded(
