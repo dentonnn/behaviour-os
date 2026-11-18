@@ -177,6 +177,18 @@ delivered for Denton's review (`02-concept-revision-v1.md`).
   small-task route (Hermes -> OpenCode worker -> fresh Codex review) applies per
   ticket; the repo's docs/agents record carries project state.
 
+- **D24 — continuous-execution route: the Linux home machine.** Denton authorized
+  (2026-11-18): the GitHub private remote and Linear mirroring proceed, and the
+  ticket queue's continuous execution host is the Linux machine
+  `denton-linux-m720q` (Herdr core `m720q`, Tailscale 100.78.49.33). Verified this
+  session: Ubuntu, Python 3.14.4, OpenCode 1.19.6, git/node/gh present, 14 GB RAM,
+  ~185 GB free, up 15h, load ~0; no codex CLI (not needed for the OpenCode worker
+  route). Standing rule from the same message: **Windows WSL is never a default
+  execution route anywhere in the workflow**; the Windows box keeps its existing
+  nightly jobs only. Sequencing: BOS issues stay OUT of "Ready for Agent" until
+  the Linux runner (or an explicitly confirmed interim host) owns pickup, so the
+  Windows 22:00 crew cannot grab the queue by accident.
+
 ## Concept reconciliation (dated 2026-11-18; the concept revision must honour this)
 
 The 2025 notes are advisory/paste-through text with unsourced figures. Never carry as
