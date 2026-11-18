@@ -1,7 +1,8 @@
 # Behaviour OS — concept revision v1
 
-Date: 2026-11-18. Status: for Denton's review.
-Basis: grill decisions D1-D16 (`01-concepts-decisions.md`).
+Date: 2026-11-18. Status: ACCEPTED by Denton, 2026-11-18 (post-review: "ok - lets continue").
+Basis: grill decisions D1-D16 + refinements D17-D19 (`01-concepts-decisions.md`);
+D20 records the acceptance.
 Supersedes: the 2025 vault notes and the Accountable Health Pods repo as the operative
 concept (both retained read-only as sources, per D5).
 

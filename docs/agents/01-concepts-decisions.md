@@ -144,6 +144,13 @@ delivered for Denton's review (`02-concept-revision-v1.md`).
 > Cost if wrong: a factory/per-round-contract migration is a known pattern; state
 > design is already adjacent.
 
+## Post-review acceptance — 2026-11-18
+
+- **D20 — concept revision v1 ACCEPTED by Denton** (chat, 2026-11-18: "ok - lets
+  continue" after the document was opened for his review). The concept doc's status
+  line is updated accordingly. Still pending: the one-time COROS OAuth login
+  (operator step).
+
 ## Concept reconciliation (dated 2026-11-18; the concept revision must honour this)
 
 The 2025 notes are advisory/paste-through text with unsourced figures. Never carry as
