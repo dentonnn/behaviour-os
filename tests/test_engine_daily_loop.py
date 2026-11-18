@@ -377,3 +377,16 @@ def test_invalid_coros_reading_does_not_block_manual_fallback(tmp_path):
     assert manual["eligible_for_selection"] is True
     assert engine.check()["source"] == "MANUAL"
     assert engine.check()["steps"] == 8_000
+
+
+def test_check_after_midnight_evaluates_before_opening_doubled_day(tmp_path):
+    clock = MutableClock(at(2026, 11, 18, 21, 0))
+    engine = make_engine(tmp_path, clock)
+    engine.set_target(target=10_000, base_stake_wei=100, request_id="setup")
+    engine.check_in(local_date="2026-11-18", steps=5_000, request_id="d1")
+
+    clock.set(at(2026, 11, 19, 0, 1))
+    engine.check()
+
+    assert engine.status("2026-11-18")["outcome"] == "MISS"
+    assert engine.status("2026-11-19")["goal"]["principal_wei"] == "200"

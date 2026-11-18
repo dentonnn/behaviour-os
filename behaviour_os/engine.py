@@ -339,7 +339,7 @@ class Engine:
                     "DATE_NOT_TODAY",
                     "manual check-in is restricted to today's local date",
                 )
-            self._open_commitment(conn, today, self._config_for(conn, today))
+            self._advance(conn)
             received_at = self.clock.now()
             if received_at >= cutoff_at(day):
                 raise DomainError(
@@ -407,7 +407,7 @@ class Engine:
         with self.repo.transaction() as conn:
             if self._latest_config(conn) is None:
                 raise DomainError("SETUP_REQUIRED", "set_target has not configured the service")
-            self._open_commitment(conn, today, self._config_for(conn, today))
+            self._advance(conn)
             for observation in fetched:
                 self._insert_observation(conn, observation)
             commitment = conn.execute(
