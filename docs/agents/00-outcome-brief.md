@@ -78,14 +78,10 @@ The MVP acceptance will at minimum observe:
 
 ## Open items
 
-- Round-3 answers: missing-data policy (recommended: a day with absent COROS data is
-  VOID — manual check-in fallback accepted until midnight; never auto-forfeit on
-  infrastructure failure, the 2025 post-mortem's core lesson) and prototype order
-  (recommended: two throwaway spikes — a live COROS MCP steps pull, and an
-  escrow-settle contract skeleton on Base Sepolia — before the real build).
-- Then: the concept-revision document (in-repo), folding D1-D14 plus pending
-  verifications (COROS MCP daily-steps coverage; MetaMask agent-wallet tooling by
-  name).
-- Telegram bot token if nudges ride Telegram (operator step; not blocking).
-- Crypto testnet (D8): contract work is R2; SEAL and secure-contract procedures
-  apply; mainnet stays reserved.
+- Denton's review of concept revision v1 (02-concept-revision-v1.md).
+- Spikes 1-2 results (COROS MCP coverage/auth; escrow loop), feeding the Stage-2
+  spec.
+- Operator steps when reached: COROS MCP OAuth if the worker runtime cannot complete
+  it unattended; funding the settler address on Base Sepolia; Telegram bot token.
+- Contract work is R2 (D8): SEAL + secure-contract procedures at design; mainnet
+  reserved.

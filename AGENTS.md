@@ -37,11 +37,9 @@ record lives in `docs/agents/`.
 
 ## Current phase (2026-11-18)
 
-Stage 1: grill round 3 (expected final round). Settled so far: daily steps; COROS MCP
-primary ingestion + manual fallback (Health Connect phase 2); agent-first interface via
-an MCP tool server with Telegram nudges; real crypto escrow on Base Sepolia from day
-one (R2; SEAL frameworks + secure-contract procedures apply; testnet deploys in scope,
-mainnet reserved); daily threshold + never-miss-twice; forfeit pot recycled as
-rewards/unlocks; office Dell hosts the engine. Open: missing-data policy, prototype
-order. Next: concept revision, then prototype, then build. The 2025 "Accountable
-Health Pods" repo is read-only reference (ruling D5). No code yet.
+Stage 1 COMPLETE: grill closed with D1-D16 settled (decisions record). Concept
+revision v1 (docs/agents/02-concept-revision-v1.md) delivered for Denton's review.
+Spikes 1-2 in flight: live COROS MCP steps pull; escrow-settle skeleton on Base
+Sepolia. Next: spec + tickets via the Codex lead, Gate A, then the build. The 2025
+"Accountable Health Pods" repo is read-only reference (ruling D5). No product code
+yet; spikes are throwaway.

@@ -100,11 +100,24 @@ recorded rulings apply and can be overturned by reply in chat at the cost named.
   is built for community-scale positive-sum later — the 2025 notes' success-aligned
   economics intent, not a failure-funded revenue model.
 
-## Frontier after round 2
+## Frontier after round 2 — CLOSED in round 3
 
-Open for round 3: the missing-data policy (void vs miss when COROS data is absent at
-evaluation time) and prototype order. Everything else is settled or belongs to the
-spec stage (stack choice = Codex lead's spec decision under Hermes sign-off).
+## Grill round 3 — settled by Denton, 2026-11-18; grill CLOSED
+
+- **D15 — missing-data policy: VOID** (recommendation accepted). A day with absent
+  COROS data at evaluation is void — no stake consequence; manual check-in accepted
+  until midnight as fallback. The engine never forfeits on infrastructure failure
+  (the failure that killed Pact, per the 2025 notes' own post-mortem). Gameable at
+  n=1; the only person harmed by gaming it is the user.
+
+- **D16 — prototype order** (recommendation accepted): two throwaway spikes before
+  the real build — spike 1: live COROS MCP steps pull through the agent stack (auth
+  path, steps coverage); spike 2: escrow-settle contract skeleton on Base Sepolia
+  (deposit -> off-chain evaluation -> settle). Results feed the spec; neither becomes
+  product code.
+
+Frontier empty: D1-D16 settled, nothing left silently assumed. Concept revision v1
+delivered for Denton's review (`02-concept-revision-v1.md`).
 
 ## Concept reconciliation (dated 2026-11-18; the concept revision must honour this)
 
