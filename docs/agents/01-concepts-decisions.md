@@ -1,0 +1,86 @@
+# Behaviour OS — concepts and decisions (Stage 1)
+
+Date: 2026-11-18. Owner: Hermes. Revision 2 — Denton's chat steering incorporated.
+
+How this record works: Denton's direct answers govern. Where he has not answered,
+recorded rulings apply and can be overturned by reply in chat at the cost named.
+
+## Decisions
+
+- **D1 — standing: CONFIRMED by Denton, 2026-11-18.** Personal project; "actually
+  build a MVP for myself to use". Not ABIG work; no ABIG audience, disclosure or
+  reporting rules apply.
+
+- **D2 — first deliverable: SUPERSEDED by Denton's steering, 2026-11-18.** In force:
+  revise the concept from start to finish, then prototype, then build. The earlier
+  "tracer slice, concept refresh folded into the spec" ruling is withdrawn; no rework
+  cost — nothing was built on it.
+
+- **D3 — MVP shape: SUPERSEDED by Denton's steering, 2026-11-18.** The first stretch
+  targets his named pillars: wearable data integration + micro-stakes platform +
+  conditional logic linking wearable data outcomes to stake conditions. The earlier
+  "manual/seeded data + mock stakes first" default is withdrawn.
+
+> Ruling D4 — predictive/AI layer: out of the MVP core. — Basis: Denton's pillar list
+> names ingestion, stakes and conditional logic; prediction was the 2025 notes'
+> differentiator but was not named in the revival. — Cost if wrong: a pattern-analysis
+> phase is added later; the data model keeps daily observations queryable so nothing
+> blocks it.
+
+> Ruling D5 — the old build: preserved read-only as reference; fresh build in this
+> repo. — Basis: `~/repos/habits accountability v1` is "Accountable Health Pods", a
+> Next.js 14 scaffold (Aug–Sep 2025) of ~988 lines: landing page, a dashboard running
+> on `lib/mock-data.ts`, generated Supabase types; no git history, no tests, no
+> working auth/health/stake integrations (its own CLAUDE.md says "may be partially
+> implemented"). — Cost if wrong: if Denton wants salvage, the schema
+> (`types/database.ts`) and design intent port over; nothing else is worth
+> transplanting. The original stays byte-untouched in place.
+
+## Concept reconciliation (dated 2026-11-18; the concept revision must honour this)
+
+The 2025 notes are advisory/paste-through text with unsourced figures. Never carry as
+fact: "94% success" (Forfeit), "78%" (StickK), "20% better outcomes", "25% higher
+adherence", the Atlanta initiative's numbers, the $2.3M healthcare-savings figure,
+revenue/pricing numbers ($29/month, 5% of stake volume). Keep as intent: one behaviour
+first; pattern evidence transparent to the user; stakes with robust verification;
+"never miss twice"-style recovery; privacy as a first-class constraint;
+success-aligned (not failure-funded) economics. The notes' "why now (2025)" rationale
+is stale in parts; nothing downstream depends on it.
+
+## Prior art (inspection evidence, 2026-11-18)
+
+Two 2025 takes on the same idea:
+
+1. **Vault notes (read-only):** solo, prediction-first "behavioural change OS" — AI
+   predicts slumps from wearable data and intervenes proactively; micro-stakes as one
+   mechanism; Telegram bot MVP; lean metrics stack.
+2. **Accountable Health Pods repo:** social, multi-user — friend pods, crypto escrow
+   stakes via Commit.wtf, Privy embedded wallets, Supabase, Farcaster discovery,
+   Google Fit + Apple Health (manual export), GPT-4o photo accountability, compliance
+   scoring. Reached scaffold-with-mock-data only; never a working product.
+
+Denton's revival deliberately sits between: personal-use, real ingestion, real stakes
+with conditional logic — neither the speculative prediction platform nor the social
+crypto pods.
+
+## Method note
+
+The first clarification form (D1–D3 defaults) timed out unanswered; Denton answered in
+chat on 2026-11-18 with the steering above and asked to retry the form. A thorough grill
+is now in progress per his instruction: rounds of frontier questions with
+recommendations; his answers reshape this record; open questions live in the outcome
+brief.
+
+## Workflow bookkeeping
+
+- Orchestrator session: Hermes on glm-5.3 (provider opencode-go) — model switched by
+  Denton from gpt-6.1-sol on 2026-11-18; role unchanged. Codex lead pool per Workflow
+  v3 §1 is GPT-6.1 Sol / GPT-6 Astra; verify the exact runtime identifier at dispatch
+  (codex-cli 0.170.0 installed at ~/.local/bin/codex).
+- Project route: normal route per Workflow v3 §1 — Hermes -> Codex lead -> bounded
+  workers, fresh Codex reviewer, Denton holds reserved acts.
+- Implementation tier: R1 default; R2 when real payment rails or any non-Denton data
+  appear. The repo is not opted into delegated integration.
+- Sources (read-only): the two vault notes under
+  `Master/01-PROJECTS/Inactive - Projects/Behaviour-OS/`; `~/repos/habits
+  accountability v1`.
