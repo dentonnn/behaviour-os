@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import json
 from datetime import date, timedelta
 from pathlib import Path
@@ -408,8 +409,7 @@ class Engine:
                 raise DomainError("SETUP_REQUIRED", "set_target has not configured the service")
             self._open_commitment(conn, today, self._config_for(conn, today))
             for observation in fetched:
-                if observation.local_date == today:
-                    self._insert_observation(conn, observation)
+                self._insert_observation(conn, observation)
             commitment = conn.execute(
                 "SELECT * FROM commitments WHERE local_date = ?", (iso_date(today),)
             ).fetchone()
@@ -434,6 +434,204 @@ class Engine:
                     else "Submit a manual check-in before local midnight."
                 ),
             }
+
+    def history(
+        self,
+        from_date: str,
+        to_date: str,
+        cursor: str | None = None,
+        page_size: int = 50,
+    ) -> dict[str, Any]:
+        start = parse_date(from_date)
+        end = parse_date(to_date)
+        if start > end:
+            raise DomainError("INVALID_RANGE", "from_date must not be after to_date")
+        if isinstance(page_size, bool) or not isinstance(page_size, int):
+            raise DomainError("INVALID_PAGE_SIZE", "page_size must be an integer")
+        if page_size < 1:
+            raise DomainError("INVALID_PAGE_SIZE", "page_size must be positive")
+        page_size = min(page_size, 50)
+
+        with self.repo.transaction() as conn:
+            if self._latest_config(conn) is None:
+                raise DomainError("SETUP_REQUIRED", "set_target has not configured the service")
+            self._advance(conn)
+            if cursor is None:
+                max_commitment_seq = conn.execute(
+                    "SELECT COALESCE(MAX(id), 0) AS value FROM commitments"
+                ).fetchone()["value"]
+                max_observation_seq = conn.execute(
+                    "SELECT COALESCE(MAX(id), 0) AS value FROM observations"
+                ).fetchone()["value"]
+                as_of = utc_iso(self.clock.now())
+                after_date = None
+                after_seq = 0
+            else:
+                snapshot = self._decode_cursor(cursor)
+                if snapshot["from_date"] != iso_date(start) or snapshot["to_date"] != iso_date(end):
+                    raise DomainError(
+                        "INVALID_CURSOR", "cursor does not match the requested date range"
+                    )
+                max_commitment_seq = snapshot["max_commitment_seq"]
+                max_observation_seq = snapshot["max_observation_seq"]
+                as_of = snapshot["as_of"]
+                after_date = snapshot["after_date"]
+                after_seq = snapshot["after_seq"]
+
+            rows = conn.execute(
+                "SELECT * FROM commitments WHERE local_date >= ? AND local_date <= ?"
+                " AND id <= ? ORDER BY local_date, id",
+                (iso_date(start), iso_date(end), max_commitment_seq),
+            ).fetchall()
+            if after_date is not None:
+                rows = [
+                    row
+                    for row in rows
+                    if row["local_date"] > after_date
+                    or (row["local_date"] == after_date and row["id"] > after_seq)
+                ]
+            page_rows = rows[:page_size]
+            has_more = len(rows) > page_size
+            next_cursor = None
+            if has_more and page_rows:
+                last = page_rows[-1]
+                next_cursor = self._encode_cursor(
+                    {
+                        "from_date": iso_date(start),
+                        "to_date": iso_date(end),
+                        "max_commitment_seq": max_commitment_seq,
+                        "max_observation_seq": max_observation_seq,
+                        "as_of": as_of,
+                        "after_date": last["local_date"],
+                        "after_seq": last["id"],
+                    }
+                )
+            return {
+                "ok": True,
+                "from_date": iso_date(start),
+                "to_date": iso_date(end),
+                "page_size": page_size,
+                "records": [
+                    self._history_record(conn, row, max_observation_seq, as_of)
+                    for row in page_rows
+                ],
+                "has_more": has_more,
+                "next_cursor": next_cursor,
+            }
+
+    @staticmethod
+    def _encode_cursor(snapshot: dict[str, Any]) -> str:
+        raw = json.dumps(snapshot, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        return base64.urlsafe_b64encode(raw).decode("ascii")
+
+    @staticmethod
+    def _decode_cursor(cursor: str) -> dict[str, Any]:
+        try:
+            raw = base64.urlsafe_b64decode(cursor.encode("ascii"))
+            snapshot = json.loads(raw)
+        except Exception as exc:
+            raise DomainError("INVALID_CURSOR", "cursor is not a valid history cursor") from exc
+        required = {
+            "from_date",
+            "to_date",
+            "max_commitment_seq",
+            "max_observation_seq",
+            "as_of",
+            "after_date",
+            "after_seq",
+        }
+        if not required.issubset(snapshot):
+            raise DomainError("INVALID_CURSOR", "cursor is missing snapshot fields")
+        return snapshot
+
+    def _history_record(self, conn, commitment, max_observation_seq: int, as_of: str):
+        day = parse_date(commitment["local_date"])
+        cutoff = utc_iso(cutoff_at(day))
+        evaluation = conn.execute(
+            "SELECT * FROM evaluations WHERE local_date = ? AND evaluated_at <= ?",
+            (commitment["local_date"], as_of),
+        ).fetchone()
+        observation_rows = conn.execute(
+            "SELECT * FROM observations WHERE local_date = ? AND id <= ?"
+            " ORDER BY received_at, id",
+            (commitment["local_date"], max_observation_seq),
+        ).fetchall()
+        usable = [
+            row
+            for row in observation_rows
+            if row["validation_status"] == "VALID" and row["steps"] >= 0
+        ]
+        selected = None
+        if evaluation is not None and evaluation["selected_observation_id"] is not None:
+            selected = next(
+                (
+                    row
+                    for row in observation_rows
+                    if row["id"] == evaluation["selected_observation_id"]
+                ),
+                None,
+            )
+        elif evaluation is None:
+            for source in ("COROS", "MANUAL"):
+                candidates = [row for row in usable if row["source"] == source]
+                if candidates:
+                    selected = max(
+                        candidates, key=lambda row: (row["received_at"], row["id"])
+                    )
+                    break
+        observations = [
+            {
+                "source": row["source"],
+                "steps": row["steps"],
+                "received_at": row["received_at"],
+                "validation_status": row["validation_status"],
+                "late": row["received_at"] >= cutoff,
+                "selected": selected is not None and row["id"] == selected["id"],
+            }
+            for row in observation_rows
+        ]
+        evaluation_view = None
+        if evaluation is not None:
+            evaluation_view = {
+                "cutoff": evaluation["cutoff_at"],
+                "evaluated_at": evaluation["evaluated_at"],
+                "absence_reason": evaluation["absence_reason"],
+                "streak_before": evaluation["streak_before"],
+                "streak_after": evaluation["streak_after"],
+                "miss_flag_before": bool(evaluation["miss_flag_before"]),
+                "miss_flag_after": bool(evaluation["miss_flag_after"]),
+            }
+        return {
+            "local_date": commitment["local_date"],
+            "sequence": commitment["id"],
+            "commitment": {
+                "target": commitment["target"],
+                "base_stake_wei": commitment["base_stake_wei"],
+                "multiplier": commitment["multiplier"],
+                "principal_wei": commitment["principal_wei"],
+                "timezone": commitment["timezone"],
+                "rule_version": commitment["rule_version"],
+                "opened_at": commitment["opened_at"],
+            },
+            "coverage": {
+                "state": commitment["coverage"],
+                "principal_wei": "0",
+            },
+            "outcome": evaluation["outcome"] if evaluation is not None else "PENDING",
+            "evaluation": evaluation_view,
+            "selected_observation": (
+                {
+                    "source": selected["source"],
+                    "steps": selected["steps"],
+                    "received_at": selected["received_at"],
+                    "validation_status": selected["validation_status"],
+                }
+                if selected is not None
+                else None
+            ),
+            "observations": observations,
+            "late_backfill": any(item["late"] for item in observations),
+        }
 
     def status(self, local_date: str | None = None) -> dict[str, Any]:
         with self.repo.transaction() as conn:

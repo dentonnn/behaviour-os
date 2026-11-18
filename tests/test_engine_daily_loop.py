@@ -245,3 +245,60 @@ def test_request_ids_replay_identically_and_conflict_on_reuse(tmp_path):
         )
         == manual
     )
+
+
+def test_history_is_inclusive_paginated_and_snapshot_stable(tmp_path):
+    clock = MutableClock(at(2026, 11, 18, 21, 0))
+    engine = make_engine(tmp_path, clock)
+    engine.set_target(target=10_000, base_stake_wei=100, request_id="setup")
+    engine.check_in(local_date="2026-11-18", steps=12_000, request_id="d1")
+    clock.set(at(2026, 11, 19, 9, 0))
+    engine.status("2026-11-19")
+
+    first = engine.history("2026-11-18", "2026-11-25", page_size=1)
+    assert [r["local_date"] for r in first["records"]] == ["2026-11-18"]
+    assert first["has_more"] is True
+    cursor = first["next_cursor"]
+
+    clock.set(at(2026, 11, 20, 9, 0))
+    engine.status("2026-11-20")
+    second = engine.history("2026-11-18", "2026-11-25", page_size=1, cursor=cursor)
+
+    assert [r["local_date"] for r in second["records"]] == ["2026-11-19"]
+    assert second["has_more"] is False
+
+    fresh = engine.history("2026-11-18", "2026-11-25", page_size=2)
+    assert [r["local_date"] for r in fresh["records"]] == ["2026-11-18", "2026-11-19"]
+    assert fresh["has_more"] is True
+
+
+def test_late_backfill_is_visible_without_changing_frozen_outcome(tmp_path):
+    clock = MutableClock(at(2026, 11, 18, 21, 0))
+    coros = FakeCorosPort()
+    engine = make_engine(tmp_path, clock, coros)
+    engine.set_target(target=10_000, base_stake_wei=100, request_id="setup")
+    engine.check_in(local_date="2026-11-18", steps=12_000, request_id="d1")
+
+    clock.set(at(2026, 11, 21, 9, 0))
+    assert engine.status("2026-11-19")["outcome"] == "VOID"
+
+    coros.readings.append(
+        ObservationInput(
+            source="COROS",
+            local_date=date(2026, 11, 19),
+            steps=20_000,
+            received_at=at(2026, 11, 20, 1, 0),
+            external_id="coros-backfill-19",
+        )
+    )
+    engine.check(refresh=True)
+
+    assert engine.status("2026-11-19")["outcome"] == "VOID"
+
+    page = engine.history("2026-11-19", "2026-11-19")
+    record = page["records"][0]
+    assert record["outcome"] == "VOID"
+    assert record["late_backfill"] is True
+    assert record["observations"][0]["source"] == "COROS"
+    assert record["observations"][0]["late"] is True
+    assert record["selected_observation"] is None
