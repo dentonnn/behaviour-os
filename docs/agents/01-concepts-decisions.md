@@ -148,8 +148,22 @@ delivered for Denton's review (`02-concept-revision-v1.md`).
 
 - **D20 — concept revision v1 ACCEPTED by Denton** (chat, 2026-11-18: "ok - lets
   continue" after the document was opened for his review). The concept doc's status
-  line is updated accordingly. Still pending: the one-time COROS OAuth login
-  (operator step).
+  line is updated accordingly. Still pending at the time: the one-time COROS OAuth
+  login — RESOLVED the same evening (token present, `opencode mcp list` shows
+  connected).
+
+- **D21 — O3 settled: the reward rule.** A 7-day hit streak unlocks half the
+  then-available pot (Denton, 2026-11-18: "go with your recommendation"). The rule
+  is snapshotted/versioned like every other commitment; live reward allocation
+  stays disabled until the rule is configured at build time; no other unlock
+  exists in v1.
+
+- **D22 — spec v1 accepted as the implementation contract.** Denton engaged the
+  five sanity-check items and settled the only open decision (O3 -> D21); the
+  Hermes ratifications (stack, bounded 2x doubling, funding-coordination,
+  fixed-payee claims) drew no objection. O1 (COROS payload/freshness) and O2
+  (Dell unattended OAuth) remain evidence gates at build time, not decisions.
+  The spec branch `docs/spec-mvp-v1` (f1172fa) merges to main on acceptance.
 
 ## Concept reconciliation (dated 2026-11-18; the concept revision must honour this)
 
