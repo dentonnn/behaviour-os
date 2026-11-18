@@ -9,7 +9,9 @@ SERVICE_TIMEZONE = "Asia/Hong_Kong"
 
 
 def utc_iso(instant: datetime) -> str:
-    return instant.astimezone(UTC).isoformat().replace("+00:00", "Z")
+    """Canonical fixed-precision UTC form, so TEXT ordering equals instant ordering."""
+    utc = instant.astimezone(UTC)
+    return utc.isoformat(timespec="microseconds").replace("+00:00", "Z")
 
 
 def parse_utc(value: str) -> datetime:
