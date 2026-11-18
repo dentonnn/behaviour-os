@@ -37,8 +37,10 @@ record lives in `docs/agents/`.
 
 ## Current phase (2026-11-18)
 
-Stage 1: thorough grill in progress. Denton's chosen sequence: grill -> concept
-revision (from start to finish) -> prototype -> build. MVP pillars confirmed:
-wearable data integration, micro-stakes platform, conditional logic linking wearable
-outcomes to stake conditions. The 2025 "Accountable Health Pods" repo is read-only
-reference (decisions record, ruling D5). No code yet.
+Stage 1: grill round 2 in progress. Round 1 settled (D6-D9): daily steps; Health
+Connect + COROS MCP ingestion (Apple/Strava/Garmin later); real crypto escrow on
+testnet from day one (contract work is R2; SEAL frameworks + secure-contract
+procedures apply; testnet deploys in scope, mainnet reserved); daily threshold +
+never-miss-twice conditional logic. Interface recommendation pending Denton's
+confirm (D10). Next: concept revision, then prototype, then build. The 2025
+"Accountable Health Pods" repo is read-only reference (ruling D5). No code yet.

@@ -36,6 +36,44 @@ recorded rulings apply and can be overturned by reply in chat at the cost named.
 > (`types/database.ts`) and design intent port over; nothing else is worth
 > transplanting. The original stays byte-untouched in place.
 
+## Grill round 1 — settled by Denton, 2026-11-18
+
+- **D6 — first behaviour: daily steps** (confirmed).
+
+- **D7 — data source: Android Health Connect + COROS MCP** (Denton's answer), with
+  Apple/Strava/Garmin as later integrations. Discovery (2026-11-18): the COROS MCP is
+  a hosted remote endpoint `https://mcpcn.coros.com/mcp` (COROS Wearables Inc.),
+  currently configured in `~/.claude.json` and present in
+  `~/.codex/config.toml.before-cloudflare-20261106-164427.bak`; it is ABSENT from the
+  current `~/.codex/config.toml` and must be re-added at build time. Denton says he
+  already confirmed it works. Catalog text advertises activity/lap detail, sleep,
+  heart rate and HRV; exact daily-steps coverage is to be verified against the live
+  endpoint at build time.
+
+- **D8 — stakes: real crypto escrow on testnet from day one** (Denton's answer;
+  supersedes the tracked-ledger recommendation). Consequences: all contract work is
+  R2 — full lens set, fresh review, recorded human review before integration (repo
+  already has no auto-merge opt-in). Testnet contract deployment is in-scope build
+  work (play money, reversible, reviewed); mainnet deployment, real funds and real
+  payments remain reserved acts. Required procedural inputs at contract design:
+  `seal-frameworks` (live retrieval from frameworks.securityalliance.org) and
+  `develop-secure-contracts`. Oracle reality: the contract cannot read
+  Health Connect/COROS data — the deterministic engine evaluates outcomes off-chain
+  and settles on-chain under an authorized settler key; n=1 self-use makes that
+  trust model acceptable, and it is stated, not hidden.
+
+- **D9 — conditional logic v1: daily threshold + never-miss-twice** (recommendation
+  accepted): hit target by midnight or forfeit; after a miss, the next day's miss
+  costs double.
+
+- **D10 — interface: OPEN.** Hermes recommendation delivered 2026-11-18:
+  agent-first — the Behaviour OS engine is deterministic code surfaced through an
+  MCP tool server; Denton converses via his existing agent stack; Telegram carries
+  the nudges; a web dashboard is deferred until the core loop is proven. Rationale:
+  the 2025 build died spending its effort on a Next.js scaffold and never reached the
+  accountability core; enforcement must be deterministic code regardless of surface;
+  Denton is agent-native. Awaiting confirm or override.
+
 ## Concept reconciliation (dated 2026-11-18; the concept revision must honour this)
 
 The 2025 notes are advisory/paste-through text with unsourced figures. Never carry as

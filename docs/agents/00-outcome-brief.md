@@ -78,7 +78,10 @@ The MVP acceptance will at minimum observe:
 
 ## Open items
 
-- Round-1 grill answers: first behaviour, data source, money mechanism, conditional
-  logic shape, interface.
+- Round-2 grill answers: interface confirmation (agent-first recommended, D10),
+  chain/testnet + wallet, ingestion v1 scope (COROS MCP primary vs Health Connect
+  both), always-on host, forfeit destination.
 - After the grill: the concept-revision document (in-repo), then the prototype scope.
-- Telegram bot token if the interface lands on Telegram (operator step; not blocking).
+- Telegram bot token if nudges ride Telegram (operator step; not blocking).
+- Crypto testnet chosen by Denton (D8): contract work is R2; SEAL and
+  secure-contract procedures apply; mainnet stays reserved.
