@@ -1,5 +1,6 @@
-from datetime import date
+from datetime import date, datetime
 
+from behaviour_os.timeutil import UTC
 from tests.support import FakeCorosPort, MutableClock, at, make_engine
 
 
@@ -437,6 +438,47 @@ def test_cumulative_coros_snapshots_are_never_summed(tmp_path):
     record = engine.history("2026-11-18", "2026-11-18")["records"][0]
     assert [o["steps"] for o in record["observations"]] == [9_000, 12_000]
     assert record["selected_observation"]["steps"] == 12_000
+
+
+def test_manual_correction_later_by_instant_wins_across_timestamp_precision(tmp_path):
+    clock = MutableClock(datetime(2026, 11, 17, 18, 0, tzinfo=UTC))
+    engine = make_engine(tmp_path, clock)
+    engine.set_target(target=10_000, base_stake_wei=100, request_id="setup")
+
+    engine.check_in(local_date="2026-11-18", steps=5_000, request_id="c1")
+    clock.set(datetime(2026, 11, 17, 18, 0, 0, 500_000, tzinfo=UTC))
+    engine.check_in(local_date="2026-11-18", steps=12_000, request_id="c2")
+
+    assert engine.check()["steps"] == 12_000
+
+    clock.set(datetime(2026, 11, 18, 16, 0, 1, tzinfo=UTC))
+
+    frozen = engine.status("2026-11-18")
+    assert frozen["outcome"] == "HIT"
+    assert frozen["evaluation"]["selected_steps"] == 12_000
+
+
+def test_observation_one_microsecond_after_cutoff_is_not_selected(tmp_path):
+    clock = MutableClock(at(2026, 11, 18, 10, 0))
+    coros = FakeCorosPort()
+    engine = make_engine(tmp_path, clock, coros)
+    engine.set_target(target=10_000, base_stake_wei=100, request_id="setup")
+    coros.readings.append(
+        ObservationInput(
+            source="COROS",
+            local_date=date(2026, 11, 18),
+            steps=12_000,
+            received_at=datetime(2026, 11, 18, 16, 0, 0, 1, tzinfo=UTC),
+            external_id="coros-after-cutoff",
+        )
+    )
+    clock.set(at(2026, 11, 18, 23, 50))
+    engine.check(refresh=True)
+
+    clock.set(at(2026, 11, 19, 0, 1))
+
+    assert engine.status("2026-11-18")["outcome"] == "VOID"
+    assert engine.history("2026-11-18", "2026-11-18")["records"][0]["late_backfill"] is True
 
 
 @pytest.mark.parametrize("bad_date", ["not-a-date", "2026-13-01", "18/11/2026"])
