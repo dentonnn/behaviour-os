@@ -43,14 +43,15 @@ means (e.g. a device/sync signal from another tool such as `coros_queryDevices`,
 which exists in the 27-tool catalogue but was not exercised). The O1 freshness
 gate remains OPEN with a named next probe.
 
-## Data-quality outlier (observed, pending Denton's confirmation)
+## Data-quality outlier (RESOLVED by Denton, 2026-11-18)
 
-One day in the captured window is internally consistent (steps/calories/exercise/
-floors all ~8x a plausible day) but wildly implausible as genuine ambulation.
-Values stay in the workspace. Pending Denton's confirmation whether that day was
-real, the parser must tolerate outliers either way: the engine consumes recorded
-values as-is (the contract is with the recorded truth, not a plausibility model),
-and any anomaly handling is a future rule version, not a v1 silent correction.
+One day in the captured window was internally consistent (steps/calories/exercise/
+floors all ~8x a plausible ordinary day) but flagged as implausible. Denton
+confirmed it was the **TransLantau 50** race day — genuine recorded data, not an
+aggregation artefact. Consequence: the COROS daily pipeline is trustworthy even at
+extreme values; the engine consumes recorded truth as-is (already the contract),
+and no v1 anomaly handling is required. Extreme-value tolerance still belongs to
+future rule versions if ever needed.
 
 ## Disposition
 
