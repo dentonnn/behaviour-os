@@ -91,7 +91,7 @@ class Engine:
             (iso_date(day),),
         ).fetchone()
 
-    def _open_commitment(self, conn, day: date, config) -> None:
+    def _open_commitment(self, conn, day: date, config):
         conn.execute(
             "INSERT OR IGNORE INTO commitments"
             " (local_date, target, base_stake_wei, timezone, rule_version,"
@@ -109,6 +109,9 @@ class Engine:
                 utc_iso(self.clock.now()),
             ),
         )
+        return conn.execute(
+            "SELECT * FROM commitments WHERE local_date = ?", (iso_date(day),)
+        ).fetchone()
 
     def set_target(
         self,
@@ -221,6 +224,82 @@ class Engine:
             if row is not None:
                 return row
         return None
+
+    def _state_before(self, conn, day: date) -> tuple[int, bool]:
+        row = conn.execute(
+            "SELECT streak_after, miss_flag_after FROM evaluations"
+            " WHERE local_date < ? ORDER BY local_date DESC LIMIT 1",
+            (iso_date(day),),
+        ).fetchone()
+        if row is None:
+            return 0, False
+        return row["streak_after"], bool(row["miss_flag_after"])
+
+    def _evaluation_for(self, conn, day: date):
+        return conn.execute(
+            "SELECT * FROM evaluations WHERE local_date = ?", (iso_date(day),)
+        ).fetchone()
+
+    def _evaluate_day(self, conn, day: date, commitment) -> None:
+        cutoff = utc_iso(cutoff_at(day))
+        selected = self._select_observation(conn, day, cutoff)
+        streak_before, miss_flag_before = self._state_before(conn, day)
+        if selected is None:
+            outcome = "VOID"
+            absence_reason = "NO_USABLE_OBSERVATION"
+            streak_after = streak_before
+            miss_flag_after = miss_flag_before
+        elif selected["steps"] >= commitment["target"]:
+            outcome = "HIT"
+            absence_reason = None
+            streak_after = streak_before + 1
+            miss_flag_after = False
+        else:
+            outcome = "MISS"
+            absence_reason = None
+            streak_after = 0
+            miss_flag_after = True
+        conn.execute(
+            "INSERT INTO evaluations"
+            " (local_date, outcome, selected_observation_id, absence_reason,"
+            "  cutoff_at, evaluated_at, streak_before, streak_after,"
+            "  miss_flag_before, miss_flag_after, target_snapshot, multiplier_snapshot)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                iso_date(day),
+                outcome,
+                selected["id"] if selected is not None else None,
+                absence_reason,
+                cutoff,
+                utc_iso(self.clock.now()),
+                streak_before,
+                streak_after,
+                int(miss_flag_before),
+                int(miss_flag_after),
+                commitment["target"],
+                commitment["multiplier"],
+            ),
+        )
+
+    def _advance(self, conn) -> None:
+        first = conn.execute(
+            "SELECT MIN(effective_date) AS first_date FROM config_versions"
+        ).fetchone()["first_date"]
+        if first is None:
+            return
+        today = self._today()
+        day = parse_date(first)
+        while day <= today:
+            commitment = conn.execute(
+                "SELECT * FROM commitments WHERE local_date = ?", (iso_date(day),)
+            ).fetchone()
+            if commitment is None:
+                commitment = self._open_commitment(
+                    conn, day, self._config_for(conn, day)
+                )
+            if day < today and self._evaluation_for(conn, day) is None:
+                self._evaluate_day(conn, day, commitment)
+            day += timedelta(days=1)
 
     def _coverage(self, day: date) -> dict[str, Any]:
         state = self.chain.funding_coverage(iso_date(day))
@@ -353,20 +432,43 @@ class Engine:
         with self.repo.transaction() as conn:
             if self._latest_config(conn) is None:
                 raise DomainError("SETUP_REQUIRED", "set_target has not configured the service")
-            day = self._today() if local_date is None else date.fromisoformat(local_date)
+            self._advance(conn)
+            day = self._today() if local_date is None else parse_date(local_date)
             commitment = conn.execute(
                 "SELECT * FROM commitments WHERE local_date = ?", (iso_date(day),)
             ).fetchone()
             if commitment is None:
-                config = self._config_for(conn, day)
-                if config is None:
-                    raise DomainError("NO_COMMITMENT", f"no commitment for {iso_date(day)}")
-                self._open_commitment(conn, day, config)
-                commitment = conn.execute(
-                    "SELECT * FROM commitments WHERE local_date = ?", (iso_date(day),)
+                raise DomainError("NO_COMMITMENT", f"no commitment for {iso_date(day)}")
+            evaluation = self._evaluation_for(conn, day)
+            selected = None
+            if evaluation is not None and evaluation["selected_observation_id"] is not None:
+                selected = conn.execute(
+                    "SELECT * FROM observations WHERE id = ?",
+                    (evaluation["selected_observation_id"],),
                 ).fetchone()
-
-            coverage = self.chain.funding_coverage(iso_date(day))
+            latest = conn.execute(
+                "SELECT streak_after, miss_flag_after FROM evaluations"
+                " ORDER BY local_date DESC LIMIT 1"
+            ).fetchone()
+            outcome = evaluation["outcome"] if evaluation is not None else "PENDING"
+            evaluation_view = None
+            if evaluation is not None:
+                evaluation_view = {
+                    "cutoff": evaluation["cutoff_at"],
+                    "evaluated_at": evaluation["evaluated_at"],
+                    "selected_source": selected["source"] if selected is not None else None,
+                    "selected_steps": selected["steps"] if selected is not None else None,
+                    "selected_received_at": (
+                        selected["received_at"] if selected is not None else None
+                    ),
+                    "absence_reason": evaluation["absence_reason"],
+                    "streak_before": evaluation["streak_before"],
+                    "streak_after": evaluation["streak_after"],
+                    "miss_flag_before": bool(evaluation["miss_flag_before"]),
+                    "miss_flag_after": bool(evaluation["miss_flag_after"]),
+                    "target_snapshot": evaluation["target_snapshot"],
+                    "multiplier_snapshot": evaluation["multiplier_snapshot"],
+                }
             return {
                 "ok": True,
                 "effective_date": iso_date(day),
@@ -378,11 +480,16 @@ class Engine:
                     "timezone": commitment["timezone"],
                     "rule_version": commitment["rule_version"],
                 },
-                "outcome": "PENDING",
-                "coverage": {
-                    "state": coverage,
-                    "principal_wei": "0",
-                    "note": "No funding tool exists in this slice; coverage is UNFUNDED.",
+                "outcome": outcome,
+                "evaluation": evaluation_view,
+                "streak": {
+                    "current": latest["streak_after"] if latest is not None else 0,
+                    "miss_flag": bool(latest["miss_flag_after"]) if latest is not None else False,
                 },
-                "next_action": "Check in before local midnight.",
+                "coverage": self._coverage(day),
+                "next_action": (
+                    "The day is frozen; no further input can change it."
+                    if evaluation is not None
+                    else "Check in before local midnight."
+                ),
             }

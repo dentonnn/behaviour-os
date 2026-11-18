@@ -45,6 +45,21 @@ CREATE UNIQUE INDEX IF NOT EXISTS observations_external
     ON observations(source, external_id)
     WHERE external_id IS NOT NULL;
 
+CREATE TABLE IF NOT EXISTS evaluations (
+    local_date TEXT PRIMARY KEY,
+    outcome TEXT NOT NULL CHECK (outcome IN ('HIT', 'MISS', 'VOID')),
+    selected_observation_id INTEGER,
+    absence_reason TEXT,
+    cutoff_at TEXT NOT NULL,
+    evaluated_at TEXT NOT NULL,
+    streak_before INTEGER NOT NULL,
+    streak_after INTEGER NOT NULL,
+    miss_flag_before INTEGER NOT NULL,
+    miss_flag_after INTEGER NOT NULL,
+    target_snapshot INTEGER NOT NULL,
+    multiplier_snapshot INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS request_log (
     request_id TEXT PRIMARY KEY,
     tool TEXT NOT NULL,

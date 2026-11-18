@@ -135,3 +135,38 @@ def test_manual_check_in_records_and_coros_reading_takes_precedence(tmp_path):
     assert later_manual["eligible_for_selection"] is False
     assert later_manual["precedence"]["coros_available"] is True
     assert engine.check()["steps"] == 9_000
+
+
+def test_midnight_evaluation_hit_miss_void_and_neutral_streak(tmp_path):
+    clock = MutableClock(at(2026, 11, 18, 21, 0))
+    engine = make_engine(tmp_path, clock)
+    engine.set_target(target=10_000, base_stake_wei=100, request_id="setup")
+
+    engine.check_in(local_date="2026-11-18", steps=10_000, request_id="d1")
+    clock.set(at(2026, 11, 19, 0, 1))
+
+    hit = engine.status("2026-11-18")
+    assert hit["outcome"] == "HIT"
+    assert hit["evaluation"]["streak_before"] == 0
+    assert hit["evaluation"]["streak_after"] == 1
+    assert hit["evaluation"]["miss_flag_after"] is False
+
+    engine.check_in(local_date="2026-11-19", steps=0, request_id="d2")
+    clock.set(at(2026, 11, 20, 0, 1))
+
+    miss = engine.status("2026-11-19")
+    assert miss["outcome"] == "MISS"
+    assert miss["evaluation"]["selected_steps"] == 0
+    assert miss["evaluation"]["streak_after"] == 0
+    assert miss["evaluation"]["miss_flag_after"] is True
+
+    assert engine.check()["steps"] is None
+    assert engine.check()["gap"] is None
+    clock.set(at(2026, 11, 21, 0, 1))
+
+    void = engine.status("2026-11-20")
+    assert void["outcome"] == "VOID"
+    assert void["evaluation"]["selected_steps"] is None
+    assert void["evaluation"]["absence_reason"] == "NO_USABLE_OBSERVATION"
+    assert void["evaluation"]["streak_after"] == 0
+    assert void["evaluation"]["miss_flag_after"] is True
