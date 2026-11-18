@@ -517,6 +517,11 @@ class Engine:
                 ],
                 "has_more": has_more,
                 "next_cursor": next_cursor,
+                "next_action": (
+                    "Request the next page with next_cursor."
+                    if has_more
+                    else "The requested range is complete."
+                ),
             }
 
     @staticmethod

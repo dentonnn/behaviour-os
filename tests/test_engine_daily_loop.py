@@ -390,3 +390,50 @@ def test_check_after_midnight_evaluates_before_opening_doubled_day(tmp_path):
 
     assert engine.status("2026-11-18")["outcome"] == "MISS"
     assert engine.status("2026-11-19")["goal"]["principal_wei"] == "200"
+
+
+def test_history_caps_page_size_and_states_next_action(tmp_path):
+    clock = MutableClock(at(2026, 11, 18, 10, 0))
+    engine = make_engine(tmp_path, clock)
+    engine.set_target(target=10_000, base_stake_wei=100, request_id="setup")
+
+    page = engine.history("2026-11-18", "2026-11-18", page_size=500)
+
+    assert page["page_size"] == 50
+    assert isinstance(page["next_action"], str) and page["next_action"]
+    record = page["records"][0]
+    assert record["commitment"]["opened_at"].endswith("Z")
+    assert record["commitment"]["timezone"] == "Asia/Hong_Kong"
+    assert record["commitment"]["rule_version"] == "bos-rules-v1"
+
+
+def test_cumulative_coros_snapshots_are_never_summed(tmp_path):
+    clock = MutableClock(at(2026, 11, 18, 10, 0))
+    coros = FakeCorosPort()
+    engine = make_engine(tmp_path, clock, coros)
+    engine.set_target(target=10_000, base_stake_wei=100, request_id="setup")
+    coros.readings.extend(
+        [
+            ObservationInput(
+                source="COROS",
+                local_date=date(2026, 11, 18),
+                steps=9_000,
+                received_at=at(2026, 11, 18, 9, 0),
+                external_id="snapshot-0900",
+            ),
+            ObservationInput(
+                source="COROS",
+                local_date=date(2026, 11, 18),
+                steps=12_000,
+                received_at=at(2026, 11, 18, 10, 0),
+                external_id="snapshot-1000",
+            ),
+        ]
+    )
+
+    engine.check(refresh=True)
+
+    assert engine.check()["steps"] == 12_000
+    record = engine.history("2026-11-18", "2026-11-18")["records"][0]
+    assert [o["steps"] for o in record["observations"]] == [9_000, 12_000]
+    assert record["selected_observation"]["steps"] == 12_000
