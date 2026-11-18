@@ -119,6 +119,31 @@ recorded rulings apply and can be overturned by reply in chat at the cost named.
 Frontier empty: D1-D16 settled, nothing left silently assumed. Concept revision v1
 delivered for Denton's review (`02-concept-revision-v1.md`).
 
+## Spec refinements — 2026-11-18 (Denton: "refine those decisions before implementation")
+
+> Ruling D17 — void semantics: REFUND. A void day returns the stake to the depositor,
+> with the VOID outcome recorded distinctly by event/getter. Streak treats a void day
+> as neutral — neither broken nor extended. — Basis: hold-until-reopen adds a
+> reopen/second-settle path and stranded-funds risk for zero behavioural value at
+> n=1; the ledger, not the contract balance, carries the distinction. — Cost if
+> wrong: the vault claim model supports delayed payee resolution; switching to
+> hold-void is additive.
+
+> Ruling D18 — payments: PULL, not push. Settle records a payee claim; funds are
+> withdrawn by the payee, and at n=1 the engine auto-claims for Denton's wallet so
+> the UX is unchanged. — Basis: the spike proved a reverting payee bricks push
+> settlement; pull removes that failure class entirely; community scale needs a
+> claim sweep anyway. — Cost if wrong: none material at n=1.
+
+> Ruling D19 — multi-round escrow: ONE vault contract with round nonces —
+> deposit(round) -> settle(round, outcome) — not one contract per day. — Basis:
+> daily rounds for years would mean hundreds of deployments under the
+> one-stake-per-contract model; a nonce'd vault keeps one address and per-round
+> on-chain history, while never-miss-twice amounts stay engine-side (the deposit
+> amount varies per day; the contract only ever moves what that round deposited). —
+> Cost if wrong: a factory/per-round-contract migration is a known pattern; state
+> design is already adjacent.
+
 ## Concept reconciliation (dated 2026-11-18; the concept revision must honour this)
 
 The 2025 notes are advisory/paste-through text with unsourced figures. Never carry as

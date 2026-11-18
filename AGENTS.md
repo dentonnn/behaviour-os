@@ -37,9 +37,11 @@ record lives in `docs/agents/`.
 
 ## Current phase (2026-11-18)
 
-Stage 1 COMPLETE: grill closed with D1-D16 settled (decisions record). Concept
-revision v1 (docs/agents/02-concept-revision-v1.md) delivered for Denton's review.
-Spikes 1-2 in flight: live COROS MCP steps pull; escrow-settle skeleton on Base
-Sepolia. Next: spec + tickets via the Codex lead, Gate A, then the build. The 2025
-"Accountable Health Pods" repo is read-only reference (ruling D5). No product code
-yet; spikes are throwaway.
+Spikes complete (docs/agents/03-spike-results-20261118.md): COROS MCP PARTIAL —
+endpoint fully characterized, daily steps documented (queryDailyHealthData), one-time
+OpenCode OAuth login still pending on this Mac; escrow skeleton VALIDATED on local
+anvil (32/32 assertions). Spec decision points refined (D17-D19 in the decisions
+record): void = refund with neutral streak treatment; pull-payments; one vault
+contract with round nonces. Next: COROS login + live fixture capture, then the
+Stage-2 spec via the Codex lead. The 2025 "Accountable Health Pods" repo is
+read-only reference (ruling D5). No product code yet; spikes are throwaway.
