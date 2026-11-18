@@ -79,9 +79,15 @@ The MVP acceptance will at minimum observe:
 ## Open items
 
 - Denton's review of concept revision v1 (02-concept-revision-v1.md).
-- Spikes 1-2 results (COROS MCP coverage/auth; escrow loop), feeding the Stage-2
-  spec.
-- Operator steps when reached: COROS MCP OAuth if the worker runtime cannot complete
-  it unattended; funding the settler address on Base Sepolia; Telegram bot token.
+- Spike results recorded (03-spike-results-20261118.md): COROS MCP PARTIAL —
+  one-time OAuth login pending; escrow skeleton VALIDATED on local anvil, real
+  Base Sepolia blocked on settler funding.
+- Operator steps, in order: (1) COROS login — in the spike directory run
+  `opencode mcp auth coros`, complete the browser login; (2) at build time, fund
+  a dedicated throwaway settler key with Base Sepolia ETH; (3) Telegram bot token
+  when nudges are wired.
+- After the COROS login: capture the live queryDailyHealthData fixture, then
+  dispatch the Stage-2 spec through the Codex lead (spec decision points: void
+  semantics, pull-payments, multi-round escrow, MCP token lifecycle).
 - Contract work is R2 (D8): SEAL + secure-contract procedures at design; mainnet
   reserved.
