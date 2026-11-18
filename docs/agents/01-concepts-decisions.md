@@ -1,6 +1,6 @@
 # Behaviour OS — concepts and decisions (Stage 1)
 
-Date: 2026-11-18. Owner: Hermes. Revision 2 — Denton's chat steering incorporated.
+Date: 2026-11-18. Owner: Hermes. Revision 3 — grill rounds 1-2 incorporated.
 
 How this record works: Denton's direct answers govern. Where he has not answered,
 recorded rulings apply and can be overturned by reply in chat at the cost named.
@@ -66,13 +66,45 @@ recorded rulings apply and can be overturned by reply in chat at the cost named.
   accepted): hit target by midnight or forfeit; after a miss, the next day's miss
   costs double.
 
-- **D10 — interface: OPEN.** Hermes recommendation delivered 2026-11-18:
-  agent-first — the Behaviour OS engine is deterministic code surfaced through an
-  MCP tool server; Denton converses via his existing agent stack; Telegram carries
-  the nudges; a web dashboard is deferred until the core loop is proven. Rationale:
-  the 2025 build died spending its effort on a Next.js scaffold and never reached the
-  accountability core; enforcement must be deterministic code regardless of surface;
-  Denton is agent-native. Awaiting confirm or override.
+## Grill round 2 — settled by Denton, 2026-11-18
+
+- **D10 — interface: agent-first, CONFIRMED by implication.** Hermes recommended
+  agent-first (2026-11-18): the Behaviour OS engine is deterministic code surfaced
+  through an MCP tool server; Denton converses via his existing agent stack; Telegram
+  carries the nudges; a web dashboard is deferred until the core loop is proven.
+  Rationale: the 2025 build died spending its effort on a Next.js scaffold and never
+  reached the accountability core; enforcement must be deterministic code regardless
+  of surface; Denton is agent-native. Denton answered round 2 assuming agent
+  operation ("perhaps the agent can have its own wallet access") and raised no
+  objection — recorded as confirmed; explicit veto still possible.
+
+- **D11 — chain and wallets: Base Sepolia; deposits from a Denton-controlled wallet
+  (Rabby / Ambire).** His open idea: the agent having its own wallet access
+  ("metamask agents"). Recorded design direction: v1 settler = a generated key held
+  on the host (testnet play money, stored server-side); agent-owned wallets via
+  MetaMask's agent/delegation tooling = a phase-2 upgrade path, to be verified by
+  exact name and capability at concept/spec time — not assumed from memory.
+
+- **D12 — ingestion v1: COROS MCP primary + manual check-in fallback; Health Connect
+  phase 2** (confirmed). Verification gates carried from D7 (daily-steps coverage of
+  the live MCP endpoint; auth path).
+
+- **D13 — host: the office Dell (denton_pc, 24/7 tailnet host).** The engine daemon
+  and settler key run there (confirmed). Mac-hosted operation is fallback-only
+  (sleeps); cloud deferred (spend).
+
+- **D14 — forfeits ("the honey"): accumulate in a pot, returned as extra rewards or
+  unlocks** (Denton's design). Implication: the escrow contract needs pot accounting
+  plus parameterized reward/refund rules. Honest v1 note: on testnet with n=1 the
+  money sting is symbolic (play money returning to him at milestones); the mechanism
+  is built for community-scale positive-sum later — the 2025 notes' success-aligned
+  economics intent, not a failure-funded revenue model.
+
+## Frontier after round 2
+
+Open for round 3: the missing-data policy (void vs miss when COROS data is absent at
+evaluation time) and prototype order. Everything else is settled or belongs to the
+spec stage (stack choice = Codex lead's spec decision under Hermes sign-off).
 
 ## Concept reconciliation (dated 2026-11-18; the concept revision must honour this)
 
@@ -104,9 +136,9 @@ crypto pods.
 ## Method note
 
 The first clarification form (D1–D3 defaults) timed out unanswered; Denton answered in
-chat on 2026-11-18 with the steering above and asked to retry the form. A thorough grill
-is now in progress per his instruction: rounds of frontier questions with
-recommendations; his answers reshape this record; open questions live in the outcome
+chat on 2026-11-18 with the steering above and asked to retry the form. The grill ran
+as chat rounds instead (forms time out on his end): round 1 settled D6-D9, round 2
+settled D10-D14. His answers reshape this record; open questions live in the outcome
 brief.
 
 ## Workflow bookkeeping
@@ -117,8 +149,8 @@ brief.
   (codex-cli 0.170.0 installed at ~/.local/bin/codex).
 - Project route: normal route per Workflow v3 §1 — Hermes -> Codex lead -> bounded
   workers, fresh Codex reviewer, Denton holds reserved acts.
-- Implementation tier: R1 default; R2 when real payment rails or any non-Denton data
-  appear. The repo is not opted into delegated integration.
+- Implementation tier: R1 default; contract/wallet work is R2 per D8. The repo is not
+  opted into delegated integration.
 - Sources (read-only): the two vault notes under
   `Master/01-PROJECTS/Inactive - Projects/Behaviour-OS/`; `~/repos/habits
   accountability v1`.
