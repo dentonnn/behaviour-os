@@ -1,0 +1,73 @@
+from __future__ import annotations
+
+import sqlite3
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Iterator
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS config_versions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    target INTEGER NOT NULL CHECK (target > 0),
+    base_stake_wei TEXT NOT NULL,
+    timezone TEXT NOT NULL,
+    rule_version TEXT NOT NULL,
+    effective_date TEXT NOT NULL UNIQUE,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS commitments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    local_date TEXT NOT NULL UNIQUE,
+    target INTEGER NOT NULL,
+    base_stake_wei TEXT NOT NULL,
+    timezone TEXT NOT NULL,
+    rule_version TEXT NOT NULL,
+    multiplier INTEGER NOT NULL,
+    principal_wei TEXT NOT NULL,
+    coverage TEXT NOT NULL,
+    opened_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS request_log (
+    request_id TEXT PRIMARY KEY,
+    tool TEXT NOT NULL,
+    args_fingerprint TEXT NOT NULL,
+    response_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+"""
+
+
+class SQLiteRepository:
+    def __init__(self, path: Path | str) -> None:
+        self.path = str(path)
+        self.ensure_schema()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.path, timeout=10)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA foreign_keys=ON")
+        return conn
+
+    def ensure_schema(self) -> None:
+        conn = self._connect()
+        try:
+            conn.executescript(SCHEMA)
+            conn.commit()
+        finally:
+            conn.close()
+
+    @contextmanager
+    def transaction(self) -> Iterator[sqlite3.Connection]:
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
