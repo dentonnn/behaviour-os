@@ -165,6 +165,18 @@ delivered for Denton's review (`02-concept-revision-v1.md`).
   (Dell unattended OAuth) remain evidence gates at build time, not decisions.
   The spec branch `docs/spec-mvp-v1` (f1172fa) merges to main on acceptance.
 
+- **D23 — ticket decomposition accepted; tiers RATIFIED.** Ten tracer-bullet tickets
+  (branch `docs/tickets-mvp-v1`, 3994ad0) reviewed by Hermes against the spec:
+  vertical slices, correct blocking edges, operator/evidence gates explicit, D21
+  folded into ticket 05 (seven-day half-pot unlock; integer-division odd-wei ruling
+  accepted). Tiers ratified as proposed: 01-02 R1; 03-10 R2 (credential,
+  personal-data, contract, signing, public-chain and host-operation subjects — the
+  conservative reading stands). After 02, tickets 03 and 04 may run in parallel
+  within the two-writer limit; ticket 03 additionally gates on the in-flight
+  fixture. Route ruling: each ticket is one self-contained packet, so the direct
+  small-task route (Hermes -> OpenCode worker -> fresh Codex review) applies per
+  ticket; the repo's docs/agents record carries project state.
+
 ## Concept reconciliation (dated 2026-11-18; the concept revision must honour this)
 
 The 2025 notes are advisory/paste-through text with unsourced figures. Never carry as
