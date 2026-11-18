@@ -92,6 +92,13 @@ class Engine:
         ).fetchone()
 
     def _open_commitment(self, conn, day: date, config):
+        last_non_void = conn.execute(
+            "SELECT outcome FROM evaluations WHERE outcome != 'VOID' AND local_date < ?"
+            " ORDER BY local_date DESC LIMIT 1",
+            (iso_date(day),),
+        ).fetchone()
+        multiplier = 2 if last_non_void is not None and last_non_void["outcome"] == "MISS" else 1
+        principal = int(config["base_stake_wei"]) * multiplier
         conn.execute(
             "INSERT OR IGNORE INTO commitments"
             " (local_date, target, base_stake_wei, timezone, rule_version,"
@@ -103,8 +110,8 @@ class Engine:
                 config["base_stake_wei"],
                 config["timezone"],
                 config["rule_version"],
-                1,
-                config["base_stake_wei"],
+                multiplier,
+                str(principal),
                 "UNFUNDED",
                 utc_iso(self.clock.now()),
             ),

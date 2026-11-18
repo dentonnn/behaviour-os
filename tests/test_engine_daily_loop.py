@@ -170,3 +170,25 @@ def test_midnight_evaluation_hit_miss_void_and_neutral_streak(tmp_path):
     assert void["evaluation"]["absence_reason"] == "NO_USABLE_OBSERVATION"
     assert void["evaluation"]["streak_after"] == 0
     assert void["evaluation"]["miss_flag_after"] is True
+
+
+def test_doubling_is_bounded_and_void_preserves_it(tmp_path):
+    clock = MutableClock(at(2026, 11, 18, 21, 0))
+    engine = make_engine(tmp_path, clock)
+    engine.set_target(target=10_000, base_stake_wei=100, request_id="setup")
+
+    engine.check_in(local_date="2026-11-18", steps=5_000, request_id="d1")
+    clock.set(at(2026, 11, 19, 0, 1))
+    assert engine.status("2026-11-19")["goal"]["principal_wei"] == "200"
+
+    engine.check_in(local_date="2026-11-19", steps=0, request_id="d2")
+    clock.set(at(2026, 11, 20, 0, 1))
+    assert engine.status("2026-11-20")["goal"]["principal_wei"] == "200"
+
+    clock.set(at(2026, 11, 21, 0, 1))
+    assert engine.status("2026-11-20")["outcome"] == "VOID"
+    assert engine.status("2026-11-21")["goal"]["principal_wei"] == "200"
+
+    engine.check_in(local_date="2026-11-21", steps=10_000, request_id="d4")
+    clock.set(at(2026, 11, 22, 0, 1))
+    assert engine.status("2026-11-22")["goal"]["principal_wei"] == "100"
