@@ -494,3 +494,88 @@ def test_the_concurrency_scenario_splits_sharing_from_non_sharing():
 
     assert sharing_auth.refresh_calls == 1
     assert naive_auth.refresh_calls == 2
+
+
+def _spy_write_state(adapter):
+    """Wrap the authority method so tests can observe every attempted write."""
+    calls = []
+    original = adapter._write_state
+
+    def spy(state, reason, **kwargs):
+        wrote = original(state, reason, **kwargs)
+        calls.append({"state": state, "reason": reason, "wrote": wrote, **kwargs})
+        return wrote
+
+    adapter._write_state = spy
+    return calls
+
+
+def _disconnect_via_failed_read(adapter):
+    with pytest.raises(CorosUnavailable):
+        adapter.fetch_daily_observations(days=7)
+    assert adapter.connection_status()["state"] == "DISCONNECTED"
+
+
+def test_verified_reconnect_routes_connected_transition_through_write_state():
+    from behaviour_os.coros_adapter import Credentials, CredentialStore
+
+    store = CredentialStore("access-1", "refresh-1")
+    adapter = _adapter(ReconnectTransport(), RecordingAuthenticator(fail=True))
+    adapter.credentials = store
+    _disconnect_via_failed_read(adapter)
+
+    store.save(Credentials("operator-access", "operator-refresh"))
+    adapter.authenticator = OperatorAuthenticator()
+    calls = _spy_write_state(adapter)
+
+    adapter.reconnect()
+
+    assert adapter.connection_status()["state"] == "CONNECTED"
+    connected_writes = [call for call in calls if call["state"] == "CONNECTED"]
+    assert len(connected_writes) == 1
+    assert connected_writes[0]["wrote"] is True
+
+
+def test_failed_reconnect_verification_never_writes_connected():
+    adapter = _adapter(
+        AlwaysUnauthorizedTransport(), RecordingAuthenticator(fail=True)
+    )
+    _disconnect_via_failed_read(adapter)
+    calls = _spy_write_state(adapter)
+
+    adapter.reconnect()
+
+    status = adapter.connection_status()
+    assert (status["state"], status["reason"]) == ("DISCONNECTED", "REFRESH_FAILED")
+    assert not [call for call in calls if call["state"] == "CONNECTED"]
+
+
+class InterveningDisconnectAuthenticator:
+    def __init__(self) -> None:
+        self.adapter = None
+
+    def refresh(self, credentials):
+        from behaviour_os.coros_adapter import Credentials
+
+        self.adapter._set_disconnected("REAUTH_REQUIRED")
+        return Credentials("operator-access", "operator-refresh-2")
+
+
+def test_intervening_disconnect_between_verified_refresh_and_write_still_wins():
+    adapter = _adapter(
+        AlwaysUnauthorizedTransport(), RecordingAuthenticator(fail=True)
+    )
+    _disconnect_via_failed_read(adapter)
+
+    authenticator = InterveningDisconnectAuthenticator()
+    authenticator.adapter = adapter
+    adapter.authenticator = authenticator
+    calls = _spy_write_state(adapter)
+
+    adapter.reconnect()
+
+    status = adapter.connection_status()
+    assert (status["state"], status["reason"]) == ("DISCONNECTED", "REAUTH_REQUIRED")
+    connected_writes = [call for call in calls if call["state"] == "CONNECTED"]
+    assert len(connected_writes) == 1
+    assert connected_writes[0]["wrote"] is False
