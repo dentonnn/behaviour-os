@@ -69,7 +69,9 @@ _SELECTORS = {
 }
 
 
-def _skip_reason(receipt: str, txid: str, nonce: str, identity: str) -> str | None:
+def _skip_reason(
+    surface: str, receipt: str, txid: str, nonce: str, identity: str
+) -> str | None:
     if txid == "NO_HASH":
         if receipt != "ABSENT":
             return (
@@ -81,10 +83,10 @@ def _skip_reason(receipt: str, txid: str, nonce: str, identity: str) -> str | No
                 "a hashless record persisted no sender nonce (no signed "
                 "submission evidence), so a consumed nonce cannot be represented"
             )
-        if identity != "ALL":
+        if surface == "CLAIM" and identity != "ALL":
             return (
-                "hashless recovery reconciles from events before any finalize "
-                "step, so chain identity is not read"
+                "a hashless claim has no event-based reconstruction; it becomes "
+                "retryable before any identity check is reached"
             )
         return None
     if receipt in ("PRESENT_1", "PRESENT_0"):
@@ -93,12 +95,8 @@ def _skip_reason(receipt: str, txid: str, nonce: str, identity: str) -> str | No
                 "a mined receipt necessarily consumed the sender nonce; FREE or "
                 "CONSUMED_BY_OTHER contradicts the receipt"
             )
-        if receipt == "PRESENT_0" and identity != "ALL":
-            return (
-                "a status-0 receipt is terminal before the identity check; it is "
-                "not a confirmation, so identity variants are observationally "
-                "identical"
-            )
+        # A status-0 receipt is terminal before identity, but the input is still
+        # reachable; the cell is tested and asserts the same terminal FAILED.
         return None
     if receipt == "HIDDEN":
         if nonce != "CONSUMED_BY_ORIGINAL":
@@ -106,17 +104,19 @@ def _skip_reason(receipt: str, txid: str, nonce: str, identity: str) -> str | No
                 "a hidden-then-returned receipt means the transaction was mined, "
                 "so the nonce is consumed by the original"
             )
-        if identity != "ALL":
-            return (
-                "hidden evidence is reconciled before any identity check, so "
-                "identity variants are observationally identical"
-            )
         return None
     # ABSENT
-    if identity != "ALL":
+    if nonce == "CONSUMED_BY_ORIGINAL":
+        if surface == "CLAIM" and identity != "ALL":
+            return (
+                "a missing claim receipt has no event-based reconstruction, so "
+                "no finalize/identity check is reached"
+            )
+        return None
+    if nonce in ("FREE", "CONSUMED_BY_OTHER") and identity != "ALL":
         return (
-            "no receipt means no finalize/identity check; replacement and "
-            "event-reconciliation decisions do not read chain identity"
+            "no receipt and no event-backed finalize: the rebroadcast/replacement "
+            "or awaiting-reconciliation path does not read chain identity"
         )
     return None
 
@@ -349,7 +349,7 @@ def _make_port() -> AnvilChainPort:
 
 @pytest.mark.parametrize("surface,receipt,txid,nonce,identity", ALL_CELLS)
 def test_recovery_input_matrix_cell(surface, receipt, txid, nonce, identity):
-    reason = _skip_reason(receipt, txid, nonce, identity)
+    reason = _skip_reason(surface, receipt, txid, nonce, identity)
     if reason is not None:
         pytest.skip(reason)
 
@@ -360,6 +360,16 @@ def test_recovery_input_matrix_cell(surface, receipt, txid, nonce, identity):
     port._remember(record)
     operation_key = record["operation_key"]
 
+    def assert_finalized(result):
+        if identity == "VAULT_UNAVAILABLE":
+            assert result["state"] == "UNCERTAIN", result
+            assert result["reason"] == "IDENTITY_UNAVAILABLE"
+        elif identity == "LIVE_CHANGED":
+            assert result["state"] == "MISMATCH", result
+            assert result["reason"] == "WRONG_CHAIN_ID"
+        else:
+            assert result["state"] == "CONFIRMED", result
+
     if receipt == "HIDDEN":
         first = port.action_status(operation_key)
         assert first["state"] in ("UNCERTAIN", "PENDING"), first
@@ -367,7 +377,7 @@ def test_recovery_input_matrix_cell(surface, receipt, txid, nonce, identity):
         assert first.get("recovery") in (None, "AWAITING_RECONCILIATION")
         scenario.hidden = False
         recovered = port.action_status(operation_key)
-        assert recovered["state"] == "CONFIRMED", recovered
+        assert_finalized(recovered)
         return
 
     if txid == "NO_HASH":
@@ -376,21 +386,13 @@ def test_recovery_input_matrix_cell(surface, receipt, txid, nonce, identity):
             assert recovered["state"] == "FAILED", recovered
             assert recovered["reason"] == "NO_SUBMISSION_EVIDENCE"
         else:
-            assert recovered["state"] == "CONFIRMED", recovered
-            assert recovered["reason"] == "RECONCILED_EXISTING"
+            assert_finalized(recovered)
         return
 
     recovered = port.action_status(operation_key)
 
     if receipt == "PRESENT_1":
-        if identity == "VAULT_UNAVAILABLE":
-            assert recovered["state"] == "UNCERTAIN", recovered
-            assert recovered["reason"] == "IDENTITY_UNAVAILABLE"
-        elif identity == "LIVE_CHANGED":
-            assert recovered["state"] == "MISMATCH", recovered
-            assert recovered["reason"] == "WRONG_CHAIN_ID"
-        else:
-            assert recovered["state"] == "CONFIRMED", recovered
+        assert_finalized(recovered)
         return
 
     if receipt == "PRESENT_0":
@@ -405,8 +407,7 @@ def test_recovery_input_matrix_cell(surface, receipt, txid, nonce, identity):
             assert recovered["state"] == "UNCERTAIN", recovered
             assert recovered["state"] != "FAILED"
         else:
-            assert recovered["state"] == "CONFIRMED", recovered
-            assert recovered["reason"] == "RECONCILED_EXISTING"
+            assert_finalized(recovered)
         return
 
     if nonce == "FREE":
