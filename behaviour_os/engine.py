@@ -294,11 +294,14 @@ class Engine:
             return response
 
     def _insert_observation(self, conn, observation: ObservationInput) -> None:
+        freshness = observation.freshness
+        if freshness is None and observation.source == "COROS":
+            freshness = "UNVERIFIED"
         conn.execute(
             "INSERT OR IGNORE INTO observations"
             " (source, local_date, steps, received_at, validation_status,"
-            "  source_timestamp, fixture_version, external_id)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            "  source_timestamp, fixture_version, external_id, freshness)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 observation.source,
                 iso_date(observation.local_date),
@@ -312,10 +315,17 @@ class Engine:
                 ),
                 observation.fixture_version,
                 observation.external_id,
+                freshness,
             ),
         )
 
-    def _select_observation(self, conn, day: date, cutoff: str | None = None):
+    def _select_observation(
+        self,
+        conn,
+        day: date,
+        cutoff: str | None = None,
+        sources: tuple[str, ...] = ("COROS", "MANUAL"),
+    ):
         sql = (
             "SELECT * FROM observations"
             " WHERE source = ? AND local_date = ? AND validation_status = 'VALID'"
@@ -324,7 +334,7 @@ class Engine:
         if cutoff is not None:
             sql += " AND received_at < ?"
         sql += " ORDER BY received_at DESC, id DESC LIMIT 1"
-        for source in ("COROS", "MANUAL"):
+        for source in sources:
             args = [source, iso_date(day)]
             if cutoff is not None:
                 args.append(cutoff)
@@ -351,22 +361,45 @@ class Engine:
     def _evaluate_day(self, conn, day: date, commitment) -> None:
         cutoff = utc_iso(cutoff_at(day))
         selected = self._select_observation(conn, day, cutoff)
+        determining = selected
         streak_before, miss_flag_before = self._state_before(conn, day)
+        absence_reason = None
         if selected is None:
             outcome = "VOID"
             absence_reason = "NO_USABLE_OBSERVATION"
-            streak_after = streak_before
-            miss_flag_after = miss_flag_before
         elif selected["steps"] >= commitment["target"]:
             outcome = "HIT"
-            absence_reason = None
-            streak_after = streak_before + 1
-            miss_flag_after = False
+        elif (
+            selected["source"] == "COROS"
+            and selected["freshness"] != "VERIFIED"
+        ):
+            manual = self._select_observation(
+                conn, day, cutoff, sources=("MANUAL",)
+            )
+            if manual is None:
+                outcome = "VOID"
+                absence_reason = "COROS_FRESHNESS_UNVERIFIED"
+            else:
+                determining = manual
+                absence_reason = "COROS_FRESHNESS_UNVERIFIED_MANUAL_FALLBACK"
+                outcome = (
+                    "HIT"
+                    if manual["steps"] >= commitment["target"]
+                    else "MISS"
+                )
         else:
             outcome = "MISS"
-            absence_reason = None
+
+        if outcome == "HIT":
+            streak_after = streak_before + 1
+            miss_flag_after = False
+        elif outcome == "MISS":
             streak_after = 0
             miss_flag_after = True
+        else:
+            streak_after = streak_before
+            miss_flag_after = miss_flag_before
+
         conn.execute(
             "INSERT INTO evaluations"
             " (local_date, outcome, selected_observation_id, absence_reason,"
@@ -376,7 +409,7 @@ class Engine:
             (
                 iso_date(day),
                 outcome,
-                selected["id"] if selected is not None else None,
+                determining["id"] if determining is not None else None,
                 absence_reason,
                 cutoff,
                 utc_iso(self._now()),
@@ -638,7 +671,10 @@ class Engine:
                 "precedence": {
                     "coros_available": coros_available,
                     "explanation": (
-                        "A usable COROS observation takes precedence over manual input."
+                        "A usable COROS observation takes precedence for display; "
+                        "while O1 freshness is unverified, a below-target COROS "
+                        "reading cannot determine MISS, so this manual check-in "
+                        "remains the outcome fallback."
                         if coros_available
                         else "No usable COROS observation; the manual check-in is eligible."
                     ),
@@ -649,25 +685,46 @@ class Engine:
             self._record_request(conn, request_id, "check_in", payload, response)
             return response
 
+    def _adapter_connectivity(self) -> dict[str, Any]:
+        reader = getattr(self.coros, "connection_status", None)
+        if callable(reader):
+            return dict(reader())
+        now = utc_iso(self._now())
+        return {
+            "state": "CONNECTED",
+            "reason": None,
+            "last_fetch_at": now,
+            "last_successful_fetch_at": now,
+            "reconnect": None,
+        }
+
     def check(self, refresh: bool = False) -> dict[str, Any]:
         today = self._today()
         connectivity: dict[str, Any] = {
             "state": "CONNECTED",
             "last_fetch_at": None,
+            "last_successful_fetch_at": None,
             "reason": None,
+            "reconnect": None,
         }
         fetched: list[ObservationInput] = []
         if refresh:
             try:
                 fetched = list(self.coros.fetch_daily_observations(days=7))
             except CorosUnavailable as exc:
+                previous = self._adapter_connectivity()
                 connectivity = {
-                    "state": "DEGRADED",
-                    "last_fetch_at": None,
-                    "reason": str(exc),
+                    "state": exc.state,
+                    "reason": exc.reason or str(exc),
+                    "last_fetch_at": previous.get("last_fetch_at"),
+                    "last_successful_fetch_at": previous.get(
+                        "last_successful_fetch_at"
+                    ),
+                    "reconnect": exc.reconnect
+                    or previous.get("reconnect"),
                 }
             else:
-                connectivity["last_fetch_at"] = utc_iso(self._now())
+                connectivity = self._adapter_connectivity()
 
         with self.repo.transaction() as conn:
             if self._latest_config(conn) is None:
@@ -681,13 +738,45 @@ class Engine:
             selected = self._select_observation(conn, today)
             steps = selected["steps"] if selected is not None else None
             source = selected["source"] if selected is not None else None
+            freshness_status = (
+                selected["freshness"] if selected is not None else None
+            )
             gap = max(commitment["target"] - steps, 0) if steps is not None else None
+            if selected is None:
+                explanation = (
+                    "No usable COROS or manual observation exists; the day is "
+                    "unavailable rather than zero."
+                )
+            elif selected["source"] == "MANUAL":
+                explanation = (
+                    "No usable COROS observation exists; the manual check-in is "
+                    "eligible fallback."
+                )
+            elif selected["steps"] >= commitment["target"]:
+                explanation = "A usable COROS observation takes precedence."
+            elif freshness_status == "VERIFIED":
+                explanation = (
+                    "The freshness-verified COROS reading determines the outcome."
+                )
+            else:
+                explanation = (
+                    "COROS freshness is unverified (O1 open); this below-target "
+                    "reading cannot determine MISS, so a manual check-in or VOID "
+                    "applies at cutoff."
+                )
             return {
                 "ok": True,
                 "effective_date": iso_date(today),
                 "steps": steps,
                 "source": source,
                 "freshness": selected["received_at"] if selected is not None else None,
+                "freshness_status": freshness_status,
+                "precedence": {
+                    "source": source,
+                    "coros_available": source == "COROS",
+                    "freshness_status": freshness_status,
+                    "explanation": explanation,
+                },
                 "target": commitment["target"],
                 "gap": gap,
                 "cutoff": utc_iso(cutoff_at(today)),
@@ -855,6 +944,7 @@ class Engine:
                 "steps": row["steps"],
                 "received_at": row["received_at"],
                 "validation_status": row["validation_status"],
+                "freshness": row["freshness"],
                 "late": row["received_at"] >= cutoff,
                 "selected": selected is not None and row["id"] == selected["id"],
             }
@@ -894,6 +984,7 @@ class Engine:
                     "steps": selected["steps"],
                     "received_at": selected["received_at"],
                     "validation_status": selected["validation_status"],
+                    "freshness": selected["freshness"],
                 }
                 if selected is not None
                 else None
@@ -1381,6 +1472,9 @@ class Engine:
                     "selected_steps": selected["steps"] if selected is not None else None,
                     "selected_received_at": (
                         selected["received_at"] if selected is not None else None
+                    ),
+                    "selected_freshness": (
+                        selected["freshness"] if selected is not None else None
                     ),
                     "absence_reason": evaluation["absence_reason"],
                     "streak_before": evaluation["streak_before"],
