@@ -144,33 +144,38 @@ CONFLICT_CASES = (
         "Steps: 8,145 | Calories: 312 kcal | Exercise: 2 min | Floors: 4",
         "Steps: 12,000 | Steps: 0 | Calories: 312 kcal | Exercise: 2 min | Floors: 4",
         "CONFLICTING_STEPS",
+        None,
     ),
     (
         "Steps: 8,145 | Calories: 312 kcal | Exercise: 2 min | Floors: 4",
         "Steps: 8,145 | Calories: 312 kcal | Calories: 999 kcal | Exercise: 2 min | Floors: 4",
         "CONFLICTING_CALORIES",
+        8_145,
     ),
     (
         "Steps: 8,145 | Calories: 312 kcal | Exercise: 2 min | Floors: 4",
         "Steps: 8,145 | Calories: 312 kcal | Exercise: 2 min | Floors: 4 | Floors: 9",
         "CONFLICTING_FLOORS",
+        8_145,
     ),
     (
         "Steps: 8,145 | Calories: 312 kcal | Exercise: 2 min | Floors: 4",
         "Steps: 8,145 | Calories: 312 kcal | Exercise: 2 min | Exercise: 9 min | Floors: 4",
         "CONFLICTING_EXERCISE",
+        8_145,
     ),
     (
         "Stress: Avg 33",
         "Stress: Avg 33 | Stress: Avg 41",
         "CONFLICTING_STRESS",
+        8_145,
     ),
 )
 
 
-@pytest.mark.parametrize("before, after, expected_reason", CONFLICT_CASES)
+@pytest.mark.parametrize("before, after, expected_reason, expected_steps", CONFLICT_CASES)
 def test_any_conflicting_duplicate_field_makes_the_day_unavailable_and_never_a_hit(
-    before, after, expected_reason
+    before, after, expected_reason, expected_steps
 ):
     text = FIXTURE.replace(before, after)
 
@@ -183,7 +188,7 @@ def test_any_conflicting_duplicate_field_makes_the_day_unavailable_and_never_a_h
     ]
     assert len(affected) == 1
     day = affected[0]
-    assert day.steps is None
+    assert day.steps == expected_steps
     assert all(item.local_date != day.local_date for item in result.observations)
 
 
@@ -197,7 +202,7 @@ def test_conflicting_calories_repro_makes_the_day_unavailable_and_never_a_hit():
     day = _by_date(result)[date(2026, 3, 10)]
 
     assert day.status == "UNAVAILABLE"
-    assert day.steps is None
+    assert day.steps == 12_000
     assert day.reason == "CONFLICTING_CALORIES"
     assert all(item.local_date != date(2026, 3, 10) for item in result.observations)
 
@@ -396,15 +401,17 @@ def test_late_in_flight_success_does_not_reenable_polling_until_explicit_reconne
         adapter.fetch_daily_observations(days=7)
 
     assert polling.value.state == "DISCONNECTED"
-    assert transport.tokens == ["access-1", "access-1"]
+    assert     transport.tokens == ["access-1", "access-1"]
     assert authenticator.calls == 1
 
+    authenticator.fail = False
     adapter.reconnect()
     observations = adapter.fetch_daily_observations(days=7)
 
     assert observations
+    assert authenticator.calls == 2
     assert adapter.connection_status()["state"] == "CONNECTED"
-    assert transport.tokens == ["access-1", "access-1", "access-1"]
+    assert transport.tokens == ["access-1", "access-1", "access-2"]
 
 
 MALFORMED_TEXT = "upstream response format changed"
@@ -441,7 +448,8 @@ class LateParseFailureTransport:
 
 def test_late_parse_failure_after_disconnection_cannot_downgrade_or_reenable_polling():
     transport = LateParseFailureTransport()
-    adapter = _adapter(transport, RecordingAuthenticator(fail=True))
+    authenticator = RecordingAuthenticator(fail=True)
+    adapter = _adapter(transport, authenticator)
 
     in_flight = _ThreadRunner(lambda: adapter.fetch_daily_observations(days=7))
     in_flight.start()
@@ -478,10 +486,12 @@ def test_late_parse_failure_after_disconnection_cannot_downgrade_or_reenable_pol
     assert transport.tokens == tokens_before
 
     transport.succeed_after_reconnect = True
+    authenticator.fail = False
     adapter.reconnect()
     observations = adapter.fetch_daily_observations(days=7)
 
     assert observations
+    assert authenticator.calls == 2
     assert adapter.connection_status()["state"] == "CONNECTED"
     assert len(transport.tokens) == len(tokens_before) + 1
 

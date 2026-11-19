@@ -158,6 +158,17 @@ class ReconnectTransport(RecordingTransport):
         return self.text
 
 
+class OperatorAuthenticator:
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def refresh(self, credentials):
+        from behaviour_os.coros_adapter import Credentials
+
+        self.calls += 1
+        return Credentials("operator-access", "operator-refresh-2")
+
+
 def test_reconnect_resumes_reads_after_disconnection():
     from behaviour_os.coros_adapter import Credentials, CredentialStore
 
@@ -171,8 +182,11 @@ def test_reconnect_resumes_reads_after_disconnection():
 
     transport.tokens.clear()
     store.save(Credentials("operator-access", "operator-refresh"))
+    authenticator = OperatorAuthenticator()
+    adapter.authenticator = authenticator
     adapter.reconnect()
 
+    assert authenticator.calls == 1
     observations = adapter.fetch_daily_observations(days=7)
 
     assert adapter.connection_status()["state"] == "CONNECTED"
