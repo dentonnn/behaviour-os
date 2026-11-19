@@ -72,52 +72,40 @@ _SELECTORS = {
 def _skip_reason(
     surface: str, receipt: str, txid: str, nonce: str, identity: str
 ) -> str | None:
+    """Return a clause-derived impossibility, never a description of the code.
+
+    Reachability is derived from clauses 1-8 plus the write-once storage
+    dependency. A cell is skipped only when the clauses make that input
+    impossible to persist or observe; every other combination is tested.
+    """
     if txid == "NO_HASH":
         if receipt != "ABSENT":
             return (
-                "a hashless record has no active or superseded hash, so a "
-                "present/hidden receipt cannot be looked up for it"
+                "clause 8: submission evidence is written before broadcast, so "
+                "a hashless record cannot have an active or superseded receipt"
             )
         if nonce != "FREE":
             return (
-                "a hashless record persisted no sender nonce (no signed "
-                "submission evidence), so a consumed nonce cannot be represented"
-            )
-        if surface == "CLAIM" and identity != "ALL":
-            return (
-                "a hashless claim has no event-based reconstruction; it becomes "
-                "retryable before any identity check is reached"
+                "clause 8: a hashless record persisted no signed submission "
+                "evidence, so this intent cannot have consumed a sender nonce"
             )
         return None
     if receipt in ("PRESENT_1", "PRESENT_0"):
         if nonce != "CONSUMED_BY_ORIGINAL":
             return (
-                "a mined receipt necessarily consumed the sender nonce; FREE or "
-                "CONSUMED_BY_OTHER contradicts the receipt"
+                "clauses 3/4: a mined receipt necessarily consumed the sender "
+                "nonce; FREE or CONSUMED_BY_OTHER contradicts the receipt"
             )
-        # A status-0 receipt is terminal before identity, but the input is still
-        # reachable; the cell is tested and asserts the same terminal FAILED.
         return None
     if receipt == "HIDDEN":
         if nonce != "CONSUMED_BY_ORIGINAL":
             return (
-                "a hidden-then-returned receipt means the transaction was mined, "
-                "so the nonce is consumed by the original"
+                "clauses 3/4: a hidden-then-returned receipt means the "
+                "transaction was mined, so its nonce is consumed by the original"
             )
         return None
-    # ABSENT
-    if nonce == "CONSUMED_BY_ORIGINAL":
-        if surface == "CLAIM" and identity != "ALL":
-            return (
-                "a missing claim receipt has no event-based reconstruction, so "
-                "no finalize/identity check is reached"
-            )
-        return None
-    if nonce in ("FREE", "CONSUMED_BY_OTHER") and identity != "ALL":
-        return (
-            "no receipt and no event-backed finalize: the rebroadcast/replacement "
-            "or awaiting-reconciliation path does not read chain identity"
-        )
+    # ABSENT: every nonce/identity combination is observable. The clauses
+    # decide the typed outcome; only the two contradictions above are skipped.
     return None
 
 
@@ -372,7 +360,7 @@ def test_recovery_input_matrix_cell(surface, receipt, txid, nonce, identity):
 
     if receipt == "HIDDEN":
         first = port.action_status(operation_key)
-        assert first["state"] in ("UNCERTAIN", "PENDING"), first
+        assert first["state"] in ("UNCERTAIN", "PENDING", "MISMATCH"), first
         assert first["state"] != "FAILED", first
         assert first.get("recovery") in (None, "AWAITING_RECONCILIATION")
         scenario.hidden = False
@@ -411,12 +399,27 @@ def test_recovery_input_matrix_cell(surface, receipt, txid, nonce, identity):
         return
 
     if nonce == "FREE":
-        assert scenario.broadcasts == 1, "the in-flight intent was not re-sent"
-        assert recovered["state"] in ("PENDING", "UNCERTAIN"), recovered
-        assert recovered["state"] != "FAILED"
+        if identity == "ALL":
+            assert scenario.broadcasts == 1, "the in-flight intent was not re-sent"
+            assert recovered["state"] in ("PENDING", "UNCERTAIN"), recovered
+            assert recovered["state"] != "FAILED"
+        else:
+            # Clause 6 extended to sends: identity is verified positively
+            # before any replacement/rebroadcast, and failure is a typed stop.
+            assert scenario.broadcasts == 0, (
+                "a recovery send broadcast after identity verification failed"
+            )
+            assert recovered["chain_id"] == str(CHAIN_ID)
+            if identity == "VAULT_UNAVAILABLE":
+                assert recovered["state"] == "UNCERTAIN", recovered
+                assert recovered["reason"] == "IDENTITY_UNAVAILABLE", recovered
+            else:
+                assert recovered["state"] == "MISMATCH", recovered
+                assert recovered["reason"] == "WRONG_CHAIN_ID", recovered
         return
 
     # nonce consumed by another transaction, no evidence for this intent
     assert recovered["state"] == "UNCERTAIN", recovered
     assert recovered["state"] != "FAILED"
     assert recovered.get("recovery") == "AWAITING_RECONCILIATION"
+    assert scenario.broadcasts == 0
