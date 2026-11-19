@@ -257,6 +257,19 @@ delivered for Denton's review (`02-concept-revision-v1.md`).
   Merged-main verification after the resolved conflict, coordinator-run:
   forge 25 tests (4 invariants) + pytest 166, both exit 0.
 
+- **D30 — O1 freshness probe resolved (negative).** Coordinator probe
+  2026-11-19 (live `coros_queryDevices` via the Mac's authenticated MCP;
+  fixture `queryDevices-20261119.json` in the orchestration workspace,
+  never committed): two bound devices, plain-prose format, NO
+  sync/last-sync/freshness field — and the daily tool already confirmed
+  none. Ruling: automatic wearable-derived MISS stays disabled in v1
+  (ticket 03's freshness gate is already correct and permanent); manual
+  check-in / manual-fallback remains the primary ingestion path. The only
+  open half of O1 is the operator comparison of parsed values against
+  Denton's COROS view. Probe hygiene note: the one-shot ran without an
+  explicit model flag (defaulted) — task-verified, but the explicit-model
+  rule stands.
+
 ## Concept reconciliation (dated 2026-11-18; the concept revision must honour this)
 
 The 2025 notes are advisory/paste-through text with unsourced figures. Never carry as
