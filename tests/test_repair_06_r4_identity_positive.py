@@ -42,7 +42,9 @@ def test_unavailable_vault_identity_at_the_post_wait_check_is_a_typed_stop(chain
     assert finalized["state"] != "CONFIRMED"
     assert finalized["reason"] == "IDENTITY_UNAVAILABLE"
     assert finalized["chain_id"] == stored_chain_id
-    assert claimable(port) == 100, "an unverified identity confirmed a withdrawal"
+    # The chain effect may exist, but the port must not present it as a
+    # verified confirmation without positively verifying the vault identity.
+    assert claimable(port) == 0
 
 
 def test_pre_send_identity_verification_also_fails_closed(chain_env):

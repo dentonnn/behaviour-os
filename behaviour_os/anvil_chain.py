@@ -665,14 +665,16 @@ class AnvilChainPort:
 
     def _identity_mismatch(self) -> str | None:
         try:
-            expected = self._vault_chain_id()
-            if expected is None:
-                expected = ANVIL_CHAIN_ID
-            if _hex_value(self.rpc.call("eth_chainId")) != expected:
-                return "WRONG_CHAIN_ID"
             code = self.rpc.call("eth_getCode", [self.vault, "latest"])
             if code in (None, "0x", "0x0"):
                 return "VAULT_IDENTITY_MISMATCH"
+            expected = self._vault_chain_id()
+            if expected is None:
+                # Identity verification is positive: an unavailable vault
+                # chainId() is never replaced by an assumed default.
+                return "VAULT_IDENTITY_UNAVAILABLE"
+            if _hex_value(self.rpc.call("eth_chainId")) != expected:
+                return "WRONG_CHAIN_ID"
             if self._view("depositor").lower() != self._depositor.lower():
                 return "VAULT_IDENTITY_MISMATCH"
             if self._view("payee").lower() != self._payee.lower():
@@ -817,8 +819,17 @@ class AnvilChainPort:
         updated = dict(result)
         reason = self._classify_send_error(exc)
         updated["detail"] = str(exc)
-        if reason == "BROADCAST_UNCERTAIN":
-            updated.update({"state": "UNCERTAIN", "reason": reason})
+        if reason in ("BROADCAST_UNCERTAIN", "NONCE_CONSUMED"):
+            # Clause 5: a nonce consumed by a mined original may surface only
+            # as "nonce too low" on a decision made after the last lookup. It
+            # is an unknown outcome to reconcile, never a retryable FAILED.
+            updated.update(
+                {
+                    "state": "UNCERTAIN",
+                    "reason": reason,
+                    "recovery": "AWAITING_RECONCILIATION",
+                }
+            )
         else:
             updated.update({"state": "FAILED", "reason": reason})
         return updated
@@ -1019,18 +1030,21 @@ class AnvilChainPort:
         """
         try:
             current_chain = _hex_value(self.rpc.call("eth_chainId"))
-            vault_chain = self._vault_chain_id()
         except AnvilRpcError as exc:
             return ("UNCERTAIN", "RPC_UNAVAILABLE", str(exc))
+        # Positive verification: the vault's immutable chainId() must be
+        # available. A suppressed RPC failure returning None is a typed stop,
+        # never a pass-by-omission.
+        vault_chain = self._vault_chain_id()
+        if vault_chain is None:
+            return ("UNCERTAIN", "IDENTITY_UNAVAILABLE", None)
         stored_chain = result.get("chain_id")
         if stored_chain is None:
-            if vault_chain is None:
-                return ("UNCERTAIN", "VAULT_IDENTITY_UNAVAILABLE", None)
             expected_chain = vault_chain
             result["chain_id"] = str(expected_chain)
         else:
             expected_chain = int(stored_chain)
-        if vault_chain is not None and expected_chain != vault_chain:
+        if expected_chain != vault_chain:
             return ("MISMATCH", "WRONG_CHAIN_ID", None)
         if current_chain != expected_chain:
             return ("MISMATCH", "WRONG_CHAIN_ID", None)
@@ -1154,10 +1168,13 @@ class AnvilChainPort:
 
     def _await_and_finalize(self, result: dict[str, Any]) -> dict[str, Any]:
         tx_hash = result.get("tx_hash")
-        if not tx_hash:
+        if not self._action_tx_hashes(result):
             return dict(result)
         try:
-            receipt = self._wait_receipt(tx_hash)
+            receipt = self._wait_receipt(tx_hash) if tx_hash else None
+            if receipt is None:
+                # Clause 7: a superseded original may be the hash that mined.
+                _found, receipt = self._receipt_for_action(result)
         except AnvilRpcError as exc:
             updated = dict(result)
             updated.update(
@@ -1178,7 +1195,7 @@ class AnvilChainPort:
             updated = dict(result)
             updated.update({"state": "UNCERTAIN", "reason": "NO_RECEIPT"})
             return updated
-        return self._finalize(result, receipt)
+        return self._finalize_with_identity(result, receipt)
 
     def _find_event(
         self, topic0: str, indexed_value: int
@@ -1493,22 +1510,21 @@ class AnvilChainPort:
             block_hash
         ).lower():
             updated = dict(action)
-            tx_hash = updated.get("tx_hash")
             # Transaction identity is part of the frozen intent. A hash that
             # re-mined into a different block is still the original; recognise
-            # it and finalize instead of discarding it for a fresh nonce.
-            if tx_hash:
+            # it, including a superseded original, and finalize instead of
+            # discarding it for a fresh nonce.
+            try:
+                _found, receipt = self._receipt_for_action(updated)
+            except AnvilRpcError:
+                receipt = None
+            if receipt is not None:
                 try:
-                    receipt = self.rpc.call(
-                        "eth_getTransactionReceipt", [tx_hash]
+                    return self._remember(
+                        self._finalize_with_identity(updated, receipt)
                     )
                 except AnvilRpcError:
-                    receipt = None
-                if receipt is not None:
-                    try:
-                        return self._remember(self._finalize(updated, receipt))
-                    except AnvilRpcError:
-                        pass
+                    pass
             for key in (
                 "receipt",
                 "block_number",
@@ -1557,6 +1573,77 @@ class AnvilChainPort:
                 return dict(action)
         return None
 
+    @staticmethod
+    def _action_tx_hashes(action: dict[str, Any]) -> list[str]:
+        """The full frozen identity set: active hash then every superseded one."""
+        hashes: list[str] = []
+        active = action.get("tx_hash")
+        if active:
+            hashes.append(str(active))
+        for value in action.get("superseded_tx_hashes") or []:
+            if value and str(value) not in hashes:
+                hashes.append(str(value))
+        return hashes
+
+    def _receipt_for_action(
+        self, action: dict[str, Any]
+    ) -> tuple[str | None, dict[str, Any] | None]:
+        """Look up a receipt under the active hash and all superseded hashes."""
+        for tx_hash in self._action_tx_hashes(action):
+            receipt = self.rpc.call("eth_getTransactionReceipt", [tx_hash])
+            if receipt is not None:
+                return tx_hash, receipt
+        return None, None
+
+    def _finalize_with_identity(
+        self, action: dict[str, Any], receipt: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Finalize a receipt and keep tx identity coherent with what mined.
+
+        A re-mined superseded original is the frozen intent; when its receipt
+        is the one that exists it becomes the active identity and the abandoned
+        replacement moves to the superseded set.
+        """
+        updated = dict(action)
+        receipt_hash = str(receipt.get("transactionHash") or "")
+        active = str(updated.get("tx_hash") or "")
+        if receipt_hash and receipt_hash.lower() != active.lower():
+            superseded = [
+                str(value) for value in updated.get("superseded_tx_hashes") or []
+            ]
+            if active and active not in superseded:
+                superseded.append(active)
+            updated["superseded_tx_hashes"] = [
+                value
+                for value in superseded
+                if value.lower() != receipt_hash.lower()
+            ]
+            updated["tx_hash"] = receipt_hash
+        return self._finalize(updated, receipt)
+
+    def _refresh_decision_inputs(
+        self, action: dict[str, Any]
+    ) -> tuple[dict[str, Any] | None, int | None, int | None]:
+        """Clause 5: re-read receipt and nonce at the send decision point."""
+        try:
+            _found, receipt = self._receipt_for_action(action)
+        except AnvilRpcError:
+            return None, None, None
+        try:
+            _pending, latest = self._sender_nonces(action)
+        except AnvilRpcError:
+            return None, None, None
+        stored = action.get("nonce")
+        return receipt, int(latest), (int(stored) if stored is not None else None)
+
+    def _awaiting(
+        self, current: dict[str, Any], reason: str | None = None
+    ) -> dict[str, Any]:
+        current["recovery"] = "AWAITING_RECONCILIATION"
+        if reason is not None:
+            current["reason"] = reason
+        return dict(current)
+
     def _reconcile_in_flight(self, action: dict[str, Any]) -> dict[str, Any]:
         operation_key = action.get("operation_key")
         with self._send_lock:
@@ -1569,28 +1656,27 @@ class AnvilChainPort:
                 return current
             tx_hash = current.get("tx_hash")
             if tx_hash:
+                # Clause 7: the full identity set, active and superseded.
                 try:
-                    receipt = self.rpc.call("eth_getTransactionReceipt", [tx_hash])
+                    _found, receipt = self._receipt_for_action(current)
                 except AnvilRpcError:
-                    current["recovery"] = "AWAITING_RECONCILIATION"
-                    return dict(current)
+                    return self._awaiting(current)
                 if receipt is not None:
                     try:
-                        return self._remember(self._finalize(current, receipt))
+                        return self._remember(
+                            self._finalize_with_identity(current, receipt)
+                        )
                     except AnvilRpcError:
-                        current["recovery"] = "AWAITING_RECONCILIATION"
-                        return dict(current)
+                        return self._awaiting(current)
                 try:
                     _pending, latest = self._sender_nonces(current)
                 except AnvilRpcError:
-                    current["recovery"] = "AWAITING_RECONCILIATION"
-                    return dict(current)
+                    return self._awaiting(current)
                 stored_nonce = current.get("nonce")
                 if stored_nonce is None:
                     # Without a recorded nonce a replacement could consume a
                     # second nonce and double-send; keep it visible as uncertain.
-                    current["recovery"] = "AWAITING_RECONCILIATION"
-                    return dict(current)
+                    return self._awaiting(current)
                 stored_nonce = int(stored_nonce)
                 if latest > stored_nonce:
                     try:
@@ -1601,17 +1687,48 @@ class AnvilChainPort:
                         return self._remember(reconciled)
                     # The nonce is consumed but the evidence is not visible yet.
                     # This is an unknown outcome, never a retryable FAILED.
-                    current.update(
-                        {
-                            "state": "UNCERTAIN",
-                            "reason": current.get("reason") or "NO_RECEIPT",
-                            "recovery": "AWAITING_RECONCILIATION",
-                        }
+                    return self._remember(
+                        self._awaiting(
+                            current, current.get("reason") or "NO_RECEIPT"
+                        )
                     )
-                    return self._remember(current)
                 if self._transaction_in_flight(tx_hash):
-                    current["recovery"] = "AWAITING_RECONCILIATION"
-                    return dict(current)
+                    return self._awaiting(current)
+                # Clause 5: the send decision re-reads live receipt and nonce
+                # state inside this serialized region, at the moment of the
+                # decision. A nonce consumed by a mined original is reconciled,
+                # never blind-broadcast then classified retryable-FAILED.
+                decision_receipt, decision_nonce, decision_stored = (
+                    self._refresh_decision_inputs(current)
+                )
+                if decision_receipt is not None:
+                    try:
+                        return self._remember(
+                            self._finalize_with_identity(
+                                current, decision_receipt
+                            )
+                        )
+                    except AnvilRpcError:
+                        return self._awaiting(current)
+                if decision_nonce is None:
+                    # The decision inputs could not be read: never send on stale
+                    # evidence.
+                    return self._awaiting(current)
+                if (
+                    decision_stored is not None
+                    and decision_nonce > decision_stored
+                ):
+                    try:
+                        reconciled = self._reconcile_without_receipt(current)
+                    except AnvilRpcError:
+                        reconciled = None
+                    if reconciled is not None:
+                        return self._remember(reconciled)
+                    return self._remember(
+                        self._awaiting(
+                            current, current.get("reason") or "NO_RECEIPT"
+                        )
+                    )
                 if current.get("state") == "SUBMITTED":
                     # Signed but not known to be on the chain: reproduce the
                     # identical transaction (same nonce and gas pricing), never
@@ -1619,7 +1736,6 @@ class AnvilChainPort:
                     try:
                         pending = self._rebroadcast_identical(current)
                     except AnvilRpcError as exc:
-                        current["recovery"] = "AWAITING_RECONCILIATION"
                         return self._remember(self._send_failure(current, exc))
                     return self._remember(self._await_and_finalize(pending))
                 submitted_at = float(current.get("submitted_at") or 0)
@@ -1634,8 +1750,18 @@ class AnvilChainPort:
                     if pending.get("state") in ("PENDING", "SUBMITTED"):
                         return self._remember(self._await_and_finalize(pending))
                     return self._remember(pending)
-                current["recovery"] = "AWAITING_RECONCILIATION"
-                return dict(current)
+                return self._awaiting(current)
+            # Clause 8: every persisted record has a recovery path. A hashless
+            # record cannot have been broadcast (submission evidence is written
+            # before broadcast), so reconcile any on-chain effect by event or
+            # identity reconstruction, and otherwise make the intent retryable
+            # instead of leaving it permanently stuck.
+            try:
+                reconciled = self._reconcile_without_receipt(current)
+            except AnvilRpcError:
+                return self._remember(self._awaiting(current))
+            if reconciled is not None:
+                return self._remember(reconciled)
             if current.get("resubmit_ready") or current.get(
                 "reason"
             ) == "REORG_ROLLBACK":
@@ -1643,7 +1769,11 @@ class AnvilChainPort:
                 if pending.get("state") in ("PENDING", "SUBMITTED"):
                     return self._remember(self._await_and_finalize(pending))
                 return self._remember(pending)
-            return dict(current)
+            current.update(
+                {"state": "FAILED", "reason": "NO_SUBMISSION_EVIDENCE"}
+            )
+            current.pop("recovery", None)
+            return self._remember(current)
 
     def _remember(self, result: dict[str, Any]) -> dict[str, Any]:
         self._actions[result["operation_key"]] = dict(result)

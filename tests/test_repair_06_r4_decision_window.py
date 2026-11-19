@@ -160,7 +160,9 @@ def test_non_sharing_decision_reference_still_double_withdraws(chain_env):
 
     class StaleDecisionPort(AnvilChainPort):
         def _refresh_decision_inputs(self, action):
-            return None, None, None
+            stored = action.get("nonce")
+            stale = int(stored) if stored is not None else None
+            return None, stale, stale
 
         def _send_failure(self, result, exc):
             updated = super()._send_failure(result, exc)
@@ -194,9 +196,9 @@ def test_non_sharing_decision_reference_still_double_withdraws(chain_env):
         stale = port.action_status(operation_key)
         assert state["mined"] is True
         assert stale["state"] == "FAILED", stale
-        retried = port.claim(operation_key, "claim:1:refund", PAYEE)
-        assert retried["state"] == "CONFIRMED", retried
     finally:
         _set_automine(url, True)
 
+    retried = port.claim(operation_key, "claim:1:refund", PAYEE)
+    assert retried["state"] == "CONFIRMED", retried
     assert claimable(port) == 0, "the split reference failed to reproduce the double send"
