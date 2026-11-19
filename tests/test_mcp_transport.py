@@ -52,6 +52,9 @@ async def _journey(tmp_path: Path) -> None:
                 "check",
                 "status",
                 "history",
+                "place_stake",
+                "settle",
+                "claim",
             }
 
             setup = _structured(

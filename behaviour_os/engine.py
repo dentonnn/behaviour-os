@@ -1127,7 +1127,8 @@ class Engine:
             now = self._now()
             rows = conn.execute(
                 "SELECT * FROM claims WHERE state IN"
-                " ('OUTSTANDING', 'FAILED', 'UNCERTAIN') ORDER BY created_at, claim_id"
+                " ('OUTSTANDING', 'SUBMITTED', 'FAILED', 'UNCERTAIN')"
+                " ORDER BY created_at, claim_id"
             ).fetchall()
             if not rows:
                 response = {
