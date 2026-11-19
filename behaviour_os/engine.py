@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import json
 import threading
+from dataclasses import dataclass
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
@@ -40,6 +41,25 @@ COVERAGE_WARNINGS = {
 }
 
 RULE_VERSION = "bos-rules-v1"
+REPEAT_MILESTONE_REASON = "REPEAT_MILESTONE_DISABLED"
+MAX_EFFECT_PASSES = 4
+
+
+@dataclass(frozen=True)
+class RewardRule:
+    version: str
+    milestone_days: int
+    numerator: int
+    denominator: int = 2
+    cadence: str = "FIRST_MILESTONE_ONLY"
+
+
+ACCEPTED_REWARD_RULE = RewardRule(
+    version="reward-rule-v1",
+    milestone_days=7,
+    numerator=1,
+    denominator=2,
+)
 
 _OPERATION_LOCKS: dict[tuple[str, str], threading.Lock] = {}
 _OPERATION_LOCKS_GUARD = threading.Lock()
@@ -63,12 +83,21 @@ def _fingerprint(payload: dict[str, Any]) -> str:
 
 
 class Engine:
-    def __init__(self, db_path: Path | str, clock, coros, chain, notifier) -> None:
+    def __init__(
+        self,
+        db_path: Path | str,
+        clock,
+        coros,
+        chain,
+        notifier,
+        reward_rule: RewardRule | None = ACCEPTED_REWARD_RULE,
+    ) -> None:
         self.repo = SQLiteRepository(db_path)
         self.clock = clock
         self.coros = coros
         self.chain = chain
         self.notifier = notifier
+        self.reward_rule = reward_rule
         self._last_now = None
 
     def _now(self):
@@ -148,6 +177,258 @@ class Engine:
             " ORDER BY effective_date DESC LIMIT 1",
             (iso_date(day),),
         ).fetchone()
+
+    def _ensure_reward_rule(self, conn) -> None:
+        if self.reward_rule is None:
+            return
+        now = utc_iso(self._now())
+        conn.execute(
+            "INSERT OR IGNORE INTO reward_rules"
+            " (version, milestone_days, numerator, denominator, cadence,"
+            "  effective_date, created_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                self.reward_rule.version,
+                self.reward_rule.milestone_days,
+                self.reward_rule.numerator,
+                self.reward_rule.denominator,
+                self.reward_rule.cadence,
+                iso_date(self._today()),
+                now,
+            ),
+        )
+
+    def _reward_rule(self, conn):
+        if self.reward_rule is None:
+            return None
+        row = conn.execute(
+            "SELECT * FROM reward_rules"
+            " ORDER BY effective_date DESC, created_at DESC LIMIT 1"
+        ).fetchone()
+        if row is None:
+            self._ensure_reward_rule(conn)
+            row = conn.execute(
+                "SELECT * FROM reward_rules"
+                " ORDER BY effective_date DESC, created_at DESC LIMIT 1"
+            ).fetchone()
+        return row
+
+    @staticmethod
+    def _first_allocation_id(milestone_days: int) -> str:
+        return f"reward:first-{milestone_days}-day"
+
+    def _maybe_record_reward(self, conn, day: date) -> None:
+        evaluation = self._evaluation_for(conn, day)
+        if evaluation is None or evaluation["outcome"] != "HIT":
+            return
+        rule = self._reward_rule(conn)
+        if rule is None:
+            return
+        milestone = int(rule["milestone_days"])
+        streak_after = int(evaluation["streak_after"])
+        if streak_after < milestone or streak_after % milestone != 0:
+            return
+
+        allocation_id = self._first_allocation_id(milestone)
+        first = conn.execute(
+            "SELECT * FROM reward_events WHERE allocation_id = ?",
+            (allocation_id,),
+        ).fetchone()
+        now = utc_iso(self._now())
+        if first is not None and first["local_date"] == iso_date(day):
+            return
+        if first is None:
+            event_id = allocation_id
+            event_allocation_id = allocation_id
+            state = "ELIGIBLE"
+            reason = None
+        else:
+            event_id = f"reward:repeat:{iso_date(day)}"
+            event_allocation_id = None
+            state = "DISABLED"
+            reason = REPEAT_MILESTONE_REASON
+        conn.execute(
+            "INSERT OR IGNORE INTO reward_events"
+            " (event_id, allocation_id, local_date, rule_version, outcome,"
+            "  streak_after, milestone_days, numerator, denominator,"
+            "  pot_at_allocation_wei, amount_wei, state, reason, reward_id,"
+            "  operation_key, claim_id, created_at, updated_at)"
+            " VALUES (?, ?, ?, ?, 'HIT', ?, ?, ?, ?, NULL, '0', ?, ?, NULL,"
+            "  NULL, NULL, ?, ?)",
+            (
+                event_id,
+                event_allocation_id,
+                iso_date(day),
+                rule["version"],
+                streak_after,
+                milestone,
+                rule["numerator"],
+                rule["denominator"],
+                state,
+                reason,
+                now,
+                now,
+            ),
+        )
+
+    def _plan_reward_allocations(self, conn) -> None:
+        if self._reward_rule(conn) is None:
+            return
+        events = conn.execute(
+            "SELECT * FROM reward_events WHERE state = 'ELIGIBLE'"
+            " ORDER BY local_date, event_id"
+        ).fetchall()
+        for event in events:
+            pending_settlement = conn.execute(
+                "SELECT 1 FROM chain_actions WHERE kind = 'SETTLE'"
+                " AND local_date < ? AND state != 'CONFIRMED' LIMIT 1",
+                (event["local_date"],),
+            ).fetchone()
+            if pending_settlement is not None:
+                continue
+            pot = int(self.chain.pot_wei())
+            amount = pot * int(event["numerator"]) // int(event["denominator"])
+            now = utc_iso(self._now())
+            if amount <= 0:
+                conn.execute(
+                    "UPDATE reward_events SET state = 'ZERO_ALLOCATION',"
+                    " reason = 'HALF_POT_INTEGER_ZERO', pot_at_allocation_wei = ?,"
+                    " amount_wei = '0', updated_at = ? WHERE event_id = ?",
+                    (str(pot), now, event["event_id"]),
+                )
+                continue
+
+            allocation_id = event["allocation_id"]
+            if allocation_id is None:
+                continue
+            operation_key = f"reward:{allocation_id}"
+            reward_id = conn.execute(
+                "SELECT COALESCE(MAX(reward_id), 0) + 1 AS value FROM reward_events"
+            ).fetchone()["value"]
+            intent = {
+                "kind": "REWARD",
+                "allocation_id": allocation_id,
+                "reward_id": int(reward_id),
+                "amount_wei": str(amount),
+                "pot_at_allocation_wei": str(pot),
+                "rule_version": event["rule_version"],
+                "local_date": event["local_date"],
+            }
+            conn.execute(
+                "INSERT OR IGNORE INTO chain_actions"
+                " (operation_key, local_date, round_nonce, kind, intent_json, state,"
+                "  attempts, updated_at)"
+                " VALUES (?, ?, NULL, 'REWARD', ?, 'QUEUED', 0, ?)",
+                (
+                    operation_key,
+                    event["local_date"],
+                    json.dumps(intent, sort_keys=True),
+                    now,
+                ),
+            )
+            conn.execute(
+                "UPDATE reward_events SET state = 'QUEUED',"
+                " pot_at_allocation_wei = ?, amount_wei = ?, reward_id = ?,"
+                " operation_key = ?, updated_at = ? WHERE event_id = ?",
+                (
+                    str(pot),
+                    str(amount),
+                    int(reward_id),
+                    operation_key,
+                    now,
+                    event["event_id"],
+                ),
+            )
+
+    def _chain_pot_wei(self) -> str | None:
+        reader = getattr(self.chain, "pot_wei", None)
+        if not callable(reader):
+            return None
+        return str(reader())
+
+    def _reward_rule_view(self, conn) -> dict[str, Any]:
+        rule = self._reward_rule(conn)
+        repeat = {
+            "state": "DISABLED",
+            "reason": REPEAT_MILESTONE_REASON,
+        }
+        if rule is None:
+            return {
+                "configured": False,
+                "version": None,
+                "milestone_days": None,
+                "numerator": None,
+                "denominator": None,
+                "cadence": None,
+                "repeat_cadence": repeat,
+            }
+        return {
+            "configured": True,
+            "version": rule["version"],
+            "milestone_days": rule["milestone_days"],
+            "numerator": rule["numerator"],
+            "denominator": rule["denominator"],
+            "cadence": rule["cadence"],
+            "repeat_cadence": repeat,
+        }
+
+    def _reward_view(self, conn, day: date) -> dict[str, Any]:
+        rule = self._reward_rule(conn)
+        rule_view = self._reward_rule_view(conn)
+        evaluation = self._evaluation_for(conn, day)
+        event = conn.execute(
+            "SELECT * FROM reward_events WHERE local_date = ?"
+            " ORDER BY created_at DESC, event_id DESC LIMIT 1",
+            (iso_date(day),),
+        ).fetchone()
+        streak_after = int(evaluation["streak_after"]) if evaluation else 0
+
+        if rule is None:
+            eligibility = {
+                "state": "DISABLED",
+                "reason": "REWARD_RULE_UNCONFIGURED",
+            }
+        elif event is not None:
+            eligibility = {"state": event["state"], "reason": event["reason"]}
+        elif evaluation is None:
+            eligibility = {"state": "PENDING", "reason": None}
+        else:
+            milestone = int(rule["milestone_days"])
+            if streak_after > 0 and streak_after % milestone == 0:
+                remaining = 0
+            else:
+                remaining = milestone - (streak_after % milestone)
+            eligibility = {
+                "state": "IN_PROGRESS",
+                "reason": None,
+                "streak_after": streak_after,
+                "days_to_milestone": remaining,
+            }
+
+        event_view = None
+        if event is not None:
+            event_view = {
+                "event_id": event["event_id"],
+                "allocation_id": event["allocation_id"],
+                "local_date": event["local_date"],
+                "rule_version": event["rule_version"],
+                "milestone_days": event["milestone_days"],
+                "streak_after": event["streak_after"],
+                "pot_at_allocation_wei": event["pot_at_allocation_wei"],
+                "amount_wei": event["amount_wei"],
+                "state": event["state"],
+                "reason": event["reason"],
+                "reward_id": event["reward_id"],
+                "operation_key": event["operation_key"],
+                "claim_id": event["claim_id"],
+            }
+        return {
+            "rule": rule_view,
+            "streak_after": streak_after,
+            "eligibility": eligibility,
+            "allocation": event_view,
+            "pot_wei": self._chain_pot_wei(),
+        }
 
     def _chain_identity(self) -> dict[str, str]:
         try:
@@ -498,7 +779,9 @@ class Engine:
                     self._queue_settlement(
                         conn, day, commitment, evaluation["outcome"]
                     )
+                self._maybe_record_reward(conn, day)
             day += timedelta(days=1)
+        self._plan_reward_allocations(conn)
 
     def _refresh_funding(self, conn, day: date):
         commitment = conn.execute(
@@ -869,6 +1152,7 @@ class Engine:
                 "from_date": iso_date(start),
                 "to_date": iso_date(end),
                 "page_size": page_size,
+                "reward_rule": self._reward_rule_view(conn),
                 "records": [
                     self._history_record(conn, row, max_observation_seq, as_of)
                     for row in page_rows
@@ -980,6 +1264,7 @@ class Engine:
             "coverage": self._coverage(conn, day),
             "settlement": self._settlement_view(conn, day),
             "claims": self._claims_view(conn, day),
+            "reward": self._reward_view(conn, day),
             "outcome": evaluation["outcome"] if evaluation is not None else "PENDING",
             "evaluation": evaluation_view,
             "selected_observation": (
@@ -1028,6 +1313,12 @@ class Engine:
                 "payee": row["payee"],
                 "state": row["state"],
                 "tx_hash": row["tx_hash"],
+                "kind": row["kind"]
+                or (
+                    "REWARD"
+                    if row["claim_id"].startswith("claim:reward:")
+                    else "REFUND"
+                ),
             }
             for row in rows
         ]
@@ -1051,8 +1342,8 @@ class Engine:
                 conn.execute(
                     "INSERT OR IGNORE INTO claims"
                     " (claim_id, local_date, round_nonce, payee, amount_wei, state,"
-                    "  operation_key, created_at, updated_at)"
-                    " VALUES (?, ?, ?, ?, ?, 'OUTSTANDING', ?, ?, ?)",
+                    "  operation_key, kind, created_at, updated_at)"
+                    " VALUES (?, ?, ?, ?, ?, 'OUTSTANDING', ?, 'REFUND', ?, ?)",
                     (
                         claim_id,
                         action_row["local_date"],
@@ -1069,6 +1360,52 @@ class Engine:
                 ).fetchone()
                 if claim_row is not None:
                     self._queue_claim(conn, claim_row, now)
+        if action_row["kind"] == "REWARD":
+            event = conn.execute(
+                "SELECT * FROM reward_events WHERE operation_key = ?",
+                (action_row["operation_key"],),
+            ).fetchone()
+            if event is not None:
+                claim_id = (
+                    result.get("claim_id") if state == "CONFIRMED" else None
+                )
+                conn.execute(
+                    "UPDATE reward_events SET state = ?, reason = ?,"
+                    " claim_id = COALESCE(?, claim_id), updated_at = ?"
+                    " WHERE event_id = ?",
+                    (
+                        state,
+                        result.get("reason"),
+                        claim_id,
+                        utc_iso(now),
+                        event["event_id"],
+                    ),
+                )
+                if state == "CONFIRMED" and claim_id is not None:
+                    conn.execute(
+                        "INSERT OR IGNORE INTO claims"
+                        " (claim_id, local_date, round_nonce, payee, amount_wei,"
+                        "  state, operation_key, kind, created_at, updated_at)"
+                        " VALUES (?, ?, NULL, ?, ?, 'OUTSTANDING', ?, 'REWARD', ?, ?)",
+                        (
+                            claim_id,
+                            event["local_date"],
+                            self._chain_identity()["payee"],
+                            str(
+                                result.get(
+                                    "claim_amount_wei", event["amount_wei"]
+                                )
+                            ),
+                            f"claim:{claim_id}",
+                            utc_iso(now),
+                            utc_iso(now),
+                        ),
+                    )
+                    claim_row = conn.execute(
+                        "SELECT * FROM claims WHERE claim_id = ?", (claim_id,)
+                    ).fetchone()
+                    if claim_row is not None:
+                        self._queue_claim(conn, claim_row, now)
         if action_row["kind"] == "CLAIM":
             conn.execute(
                 "UPDATE claims SET state = ?, tx_hash = ?, updated_at = ?"
@@ -1352,45 +1689,68 @@ class Engine:
     def process_pending_effects(self, now=None) -> list[dict[str, Any]]:
         now = self._now() if now is None else now
         processed: list[dict[str, Any]] = []
-        with self.repo.transaction() as conn:
-            rows = conn.execute(
-                "SELECT * FROM chain_actions WHERE kind IN ('SETTLE', 'CLAIM')"
-                " AND state IN ('QUEUED', 'SUBMITTED', 'UNCERTAIN', 'FAILED')"
-                " ORDER BY updated_at, operation_key"
-            ).fetchall()
-        for row in rows:
-            with self._lock_for(row["operation_key"]):
-                with self.repo.transaction() as conn:
-                    current = conn.execute(
-                        "SELECT * FROM chain_actions WHERE operation_key = ?",
-                        (row["operation_key"],),
-                    ).fetchone()
-                if current is None or current["state"] not in (
-                    "QUEUED",
-                    "SUBMITTED",
-                    "UNCERTAIN",
-                    "FAILED",
-                ):
-                    continue
-                intent = json.loads(current["intent_json"])
-                if current["kind"] == "SETTLE":
-                    result = self.chain.settle(
-                        current["operation_key"],
-                        current["round_nonce"],
-                        intent["outcome"],
-                        at=now,
-                    )
-                else:
-                    result = self.chain.claim(
-                        current["operation_key"], intent["claim_id"], intent["payee"], at=now
-                    )
-                with self.repo.transaction() as conn:
-                    action = conn.execute(
-                        "SELECT * FROM chain_actions WHERE operation_key = ?",
-                        (current["operation_key"],),
-                    ).fetchone()
-                    self._apply_action_result(conn, action, result, now)
-                processed.append(result)
+        for _ in range(MAX_EFFECT_PASSES):
+            with self.repo.transaction() as conn:
+                if self._latest_config(conn) is not None:
+                    self._advance(conn, now=now)
+                rows = conn.execute(
+                    "SELECT * FROM chain_actions"
+                    " WHERE kind IN ('SETTLE', 'REWARD', 'CLAIM')"
+                    " AND state IN ('QUEUED', 'SUBMITTED', 'UNCERTAIN', 'FAILED')"
+                    " ORDER BY CASE kind WHEN 'SETTLE' THEN 0 WHEN 'REWARD' THEN 1"
+                    " ELSE 2 END, updated_at, operation_key"
+                ).fetchall()
+            if not rows:
+                break
+            pass_results: list[dict[str, Any]] = []
+            for row in rows:
+                with self._lock_for(row["operation_key"]):
+                    with self.repo.transaction() as conn:
+                        current = conn.execute(
+                            "SELECT * FROM chain_actions WHERE operation_key = ?",
+                            (row["operation_key"],),
+                        ).fetchone()
+                    if current is None or current["state"] not in (
+                        "QUEUED",
+                        "SUBMITTED",
+                        "UNCERTAIN",
+                        "FAILED",
+                    ):
+                        continue
+                    intent = json.loads(current["intent_json"])
+                    if current["kind"] == "SETTLE":
+                        result = self.chain.settle(
+                            current["operation_key"],
+                            current["round_nonce"],
+                            intent["outcome"],
+                            at=now,
+                        )
+                    elif current["kind"] == "REWARD":
+                        result = self.chain.allocate_reward(
+                            current["operation_key"],
+                            int(intent["reward_id"]),
+                            int(intent["amount_wei"]),
+                            at=now,
+                        )
+                    else:
+                        result = self.chain.claim(
+                            current["operation_key"],
+                            intent["claim_id"],
+                            intent["payee"],
+                            at=now,
+                        )
+                    with self.repo.transaction() as conn:
+                        action = conn.execute(
+                            "SELECT * FROM chain_actions WHERE operation_key = ?",
+                            (current["operation_key"],),
+                        ).fetchone()
+                        self._apply_action_result(conn, action, result, now)
+                    pass_results.append(result)
+            processed.extend(pass_results)
+            if not pass_results or not all(
+                result.get("state") == "CONFIRMED" for result in pass_results
+            ):
+                break
         return processed
 
     def recover(self) -> dict[str, Any]:
@@ -1508,6 +1868,7 @@ class Engine:
                 "coverage": self._coverage(conn, day),
                 "settlement": self._settlement_view(conn, day),
                 "claims": self._claims_view(conn, day),
+                "reward": self._reward_view(conn, day),
                 "next_action": (
                     "The day is frozen; no further input can change it."
                     if evaluation is not None

@@ -53,6 +53,7 @@ _VIEW_SIGNATURES = {
     "totalBacked": ((), ("uint256",)),
     "surplus": ((), ("uint256",)),
     "claimable": (("address",), ("uint256",)),
+    "rewardAllocated": (("uint256",), ("bool",)),
 }
 
 _ROUND_TYPE = "(uint256,uint256,uint256,address,uint8,bool,bool)"
@@ -83,6 +84,28 @@ VAULT_ABI: list[dict[str, Any]] = [
         "stateMutability": "nonpayable",
         "inputs": [{"name": "amount", "type": "uint256"}],
         "outputs": [],
+    },
+    {
+        "type": "function",
+        "name": "allocateReward",
+        "stateMutability": "nonpayable",
+        "inputs": [
+            {"name": "rewardId", "type": "uint256"},
+            {"name": "amount", "type": "uint256"},
+        ],
+        "outputs": [],
+    },
+    {
+        "type": "event",
+        "name": "RewardAllocated",
+        "anonymous": False,
+        "inputs": [
+            {"name": "rewardId", "type": "uint256", "indexed": True},
+            {"name": "amount", "type": "uint256", "indexed": False},
+            {"name": "potAfter", "type": "uint256", "indexed": False},
+            {"name": "payee", "type": "address", "indexed": True},
+            {"name": "chainId", "type": "uint256", "indexed": False},
+        ],
     },
     {
         "type": "event",
@@ -403,6 +426,57 @@ class AnvilChainPort:
             return self._remember(result)
         return self._remember(self._claim_receipt(result, receipt))
 
+    def allocate_reward(
+        self,
+        operation_key: str,
+        reward_id: int,
+        amount_wei: int,
+        at: datetime | None = None,
+    ) -> dict[str, Any]:
+        reward_id = int(reward_id)
+        amount_wei = int(amount_wei)
+        result: dict[str, Any] = {
+            "kind": "REWARD",
+            "operation_key": operation_key,
+            "reward_id": reward_id,
+            "amount_wei": str(amount_wei),
+        }
+        guarded = self._replay_guard(operation_key)
+        if guarded is not None:
+            return guarded
+        reason = self._identity_mismatch()
+        if reason is not None:
+            result.update({"state": "FAILED", "reason": reason})
+            return self._remember(result)
+        if amount_wei <= 0:
+            result.update({"state": "FAILED", "reason": "ZERO_REWARD"})
+            return self._remember(result)
+        if self._view("rewardAllocated", (reward_id,)):
+            result.update({"state": "FAILED", "reason": "REWARD_ALREADY_ALLOCATED"})
+            return self._remember(result)
+        if amount_wei > int(self._view("unallocatedPot")):
+            result.update({"state": "FAILED", "reason": "REWARD_EXCEEDS_POT"})
+            return self._remember(result)
+
+        data = _call_data(
+            "allocateReward", ("uint256", "uint256"), (reward_id, amount_wei)
+        )
+        try:
+            with self._send_lock:
+                tx_hash = self._send(self._settler_key, self.vault, 0, data, gas=250_000)
+        except AnvilRpcError as exc:
+            result.update({"state": "FAILED", "reason": "REVERTED", "detail": str(exc)})
+            return self._remember(result)
+
+        result["tx_hash"] = tx_hash
+        result["state"] = "PENDING"
+        self._remember(result)
+        receipt = self._wait_receipt(tx_hash)
+        if receipt is None:
+            result.update({"state": "UNCERTAIN", "reason": "NO_RECEIPT"})
+            return self._remember(result)
+        return self._remember(self._reward_receipt(result, receipt))
+
     def action_status(self, operation_key: str) -> dict[str, Any]:
         action = self._actions.get(operation_key)
         if action is None:
@@ -465,6 +539,15 @@ class AnvilChainPort:
         if claim_id in self._claims:
             return self._claims[claim_id]
         parts = claim_id.split(":")
+        if (
+            len(parts) == 4
+            and parts[0] == "claim"
+            and parts[1] == "reward"
+        ):
+            try:
+                return int(parts[3])
+            except ValueError:
+                return None
         if len(parts) == 3 and parts[0] == "claim" and parts[2] == "refund":
             try:
                 round_nonce = int(parts[1])
@@ -576,6 +659,8 @@ class AnvilChainPort:
             updated = self._settle_receipt(updated, receipt)
         elif updated.get("kind") == "CLAIM":
             updated = self._claim_receipt(updated, receipt)
+        elif updated.get("kind") == "REWARD":
+            updated = self._reward_receipt(updated, receipt)
         elif _hex_value(receipt["status"]) != 1:
             updated.update({"state": "FAILED", "reason": "REVERTED"})
         else:
@@ -601,6 +686,23 @@ class AnvilChainPort:
             result["claim_amount_wei"] = str(amount)
         else:
             result["pot_wei"] = str(self.pot_wei())
+        return result
+
+    def _reward_receipt(
+        self, result: dict[str, Any], receipt: dict[str, Any]
+    ) -> dict[str, Any]:
+        if _hex_value(receipt["status"]) != 1:
+            result.update({"state": "FAILED", "reason": "REVERTED"})
+            return result
+        result["state"] = "CONFIRMED"
+        result.pop("reason", None)
+        result["confirmed_at"] = self._block_time(receipt["blockNumber"])
+        amount = int(result["amount_wei"])
+        claim_id = f"claim:reward:{result['reward_id']}:{amount}"
+        self._claims[claim_id] = amount
+        result["claim_id"] = claim_id
+        result["claim_amount_wei"] = str(amount)
+        result["pot_wei"] = str(self._view("unallocatedPot"))
         return result
 
     def _claim_receipt(
