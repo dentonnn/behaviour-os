@@ -1,0 +1,104 @@
+from __future__ import annotations
+
+import sqlite3
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Iterator
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS config_versions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    target INTEGER NOT NULL CHECK (target > 0),
+    base_stake_wei TEXT NOT NULL,
+    timezone TEXT NOT NULL,
+    rule_version TEXT NOT NULL,
+    effective_date TEXT NOT NULL UNIQUE,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS commitments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    local_date TEXT NOT NULL UNIQUE,
+    target INTEGER NOT NULL,
+    base_stake_wei TEXT NOT NULL,
+    timezone TEXT NOT NULL,
+    rule_version TEXT NOT NULL,
+    multiplier INTEGER NOT NULL,
+    principal_wei TEXT NOT NULL,
+    coverage TEXT NOT NULL,
+    opened_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS observations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    source TEXT NOT NULL CHECK (source IN ('COROS', 'MANUAL')),
+    local_date TEXT NOT NULL,
+    steps INTEGER NOT NULL CHECK (steps >= 0),
+    received_at TEXT NOT NULL,
+    validation_status TEXT NOT NULL,
+    source_timestamp TEXT,
+    fixture_version TEXT,
+    external_id TEXT
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS observations_external
+    ON observations(source, external_id)
+    WHERE external_id IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS evaluations (
+    local_date TEXT PRIMARY KEY,
+    outcome TEXT NOT NULL CHECK (outcome IN ('HIT', 'MISS', 'VOID')),
+    selected_observation_id INTEGER,
+    absence_reason TEXT,
+    cutoff_at TEXT NOT NULL,
+    evaluated_at TEXT NOT NULL,
+    streak_before INTEGER NOT NULL,
+    streak_after INTEGER NOT NULL,
+    miss_flag_before INTEGER NOT NULL,
+    miss_flag_after INTEGER NOT NULL,
+    target_snapshot INTEGER NOT NULL,
+    multiplier_snapshot INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS request_log (
+    request_id TEXT PRIMARY KEY,
+    tool TEXT NOT NULL,
+    args_fingerprint TEXT NOT NULL,
+    response_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+"""
+
+
+class SQLiteRepository:
+    def __init__(self, path: Path | str) -> None:
+        self.path = str(path)
+        self.ensure_schema()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.path, timeout=10)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA foreign_keys=ON")
+        return conn
+
+    def ensure_schema(self) -> None:
+        conn = self._connect()
+        try:
+            conn.executescript(SCHEMA)
+            conn.commit()
+        finally:
+            conn.close()
+
+    @contextmanager
+    def transaction(self) -> Iterator[sqlite3.Connection]:
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
