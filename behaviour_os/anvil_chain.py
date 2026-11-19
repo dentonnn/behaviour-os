@@ -57,6 +57,7 @@ _VIEW_SIGNATURES = {
 
 _ROUND_TYPE = "(uint256,uint256,uint256,address,uint8,bool,bool)"
 _OUTCOME_CODES = {"HIT": 1, "MISS": 2, "VOID": 3}
+_IN_FLIGHT_STATES = ("PENDING", "UNCERTAIN", "SUBMITTED")
 
 VAULT_ABI: list[dict[str, Any]] = [
     {
@@ -310,9 +311,9 @@ class AnvilChainPort:
             "round_nonce": round_nonce,
             "outcome": outcome,
         }
-        existing = self._actions.get(operation_key)
-        if existing is not None and existing.get("state") == "CONFIRMED":
-            return dict(existing)
+        guarded = self._replay_guard(operation_key)
+        if guarded is not None:
+            return guarded
         reason = self._identity_mismatch()
         if reason is not None:
             result.update({"state": "FAILED", "reason": reason})
@@ -341,26 +342,14 @@ class AnvilChainPort:
             result.update({"state": "FAILED", "reason": "REVERTED", "detail": str(exc)})
             return self._remember(result)
 
-        receipt = self._wait_receipt(tx_hash)
         result["tx_hash"] = tx_hash
+        result["state"] = "PENDING"
+        self._remember(result)
+        receipt = self._wait_receipt(tx_hash)
         if receipt is None:
             result.update({"state": "UNCERTAIN", "reason": "NO_RECEIPT"})
             return self._remember(result)
-        if _hex_value(receipt["status"]) != 1:
-            result.update({"state": "FAILED", "reason": "REVERTED"})
-            return self._remember(result)
-
-        result["state"] = "CONFIRMED"
-        result["confirmed_at"] = self._block_time(receipt["blockNumber"])
-        if outcome in ("HIT", "VOID"):
-            claim_id = f"claim:{round_nonce}:refund"
-            amount = self._get_round(round_nonce)["principal"]
-            self._claims[claim_id] = amount
-            result["claim_id"] = claim_id
-            result["claim_amount_wei"] = str(amount)
-        else:
-            result["pot_wei"] = str(self.pot_wei())
-        return self._remember(result)
+        return self._remember(self._settle_receipt(result, receipt))
 
     def claim(
         self,
@@ -375,9 +364,9 @@ class AnvilChainPort:
             "claim_id": claim_id,
             "payee": payee,
         }
-        existing = self._actions.get(operation_key)
-        if existing is not None and existing.get("state") == "CONFIRMED":
-            return dict(existing)
+        guarded = self._replay_guard(operation_key)
+        if guarded is not None:
+            return guarded
         if to_checksum_address(payee) != self._payee:
             result.update({"state": "FAILED", "reason": "WRONG_PAYEE"})
             return self._remember(result)
@@ -404,31 +393,22 @@ class AnvilChainPort:
             )
             return self._remember(result)
 
-        receipt = self._wait_receipt(tx_hash)
         result["tx_hash"] = tx_hash
         result["amount_wei"] = str(amount)
+        result["state"] = "PENDING"
+        self._remember(result)
+        receipt = self._wait_receipt(tx_hash)
         if receipt is None:
             result.update({"state": "UNCERTAIN", "reason": "NO_RECEIPT"})
             return self._remember(result)
-        if _hex_value(receipt["status"]) != 1:
-            result.update({"state": "FAILED", "reason": "TRANSFER_REVERTED"})
-            return self._remember(result)
-        result["state"] = "CONFIRMED"
-        result["confirmed_at"] = self._block_time(receipt["blockNumber"])
-        return self._remember(result)
+        return self._remember(self._claim_receipt(result, receipt))
 
     def action_status(self, operation_key: str) -> dict[str, Any]:
         action = self._actions.get(operation_key)
         if action is None:
             return {"state": "MISSING", "operation_key": operation_key}
-        tx_hash = action.get("tx_hash")
-        if action.get("state") == "UNCERTAIN" and tx_hash:
-            receipt = self._wait_receipt(tx_hash, timeout=0.5)
-            if receipt is not None:
-                action["state"] = (
-                    "CONFIRMED" if _hex_value(receipt["status"]) == 1 else "FAILED"
-                )
-                self._persist()
+        if action.get("state") in _IN_FLIGHT_STATES:
+            return self._reconcile_in_flight(action)
         return dict(action)
 
     def pot_wei(self) -> str:
@@ -574,6 +554,65 @@ class AnvilChainPort:
         if block is None:
             return None
         return datetime.fromtimestamp(int(block["timestamp"], 16), tz=UTC).isoformat()
+
+    def _replay_guard(self, operation_key: str) -> dict[str, Any] | None:
+        """Return the cached result a replay must honour, or None to retry."""
+        existing = self._actions.get(operation_key)
+        if existing is None or existing.get("state") == "FAILED":
+            return None
+        if existing.get("state") in _IN_FLIGHT_STATES:
+            return self._reconcile_in_flight(existing)
+        return dict(existing)
+
+    def _reconcile_in_flight(self, action: dict[str, Any]) -> dict[str, Any]:
+        tx_hash = action.get("tx_hash")
+        if not tx_hash:
+            return dict(action)
+        receipt = self.rpc.call("eth_getTransactionReceipt", [tx_hash])
+        if receipt is None:
+            return dict(action)
+        updated = dict(action)
+        if updated.get("kind") == "SETTLE":
+            updated = self._settle_receipt(updated, receipt)
+        elif updated.get("kind") == "CLAIM":
+            updated = self._claim_receipt(updated, receipt)
+        elif _hex_value(receipt["status"]) != 1:
+            updated.update({"state": "FAILED", "reason": "REVERTED"})
+        else:
+            updated["state"] = "CONFIRMED"
+            updated.pop("reason", None)
+            updated["confirmed_at"] = self._block_time(receipt["blockNumber"])
+        return self._remember(updated)
+
+    def _settle_receipt(
+        self, result: dict[str, Any], receipt: dict[str, Any]
+    ) -> dict[str, Any]:
+        if _hex_value(receipt["status"]) != 1:
+            result.update({"state": "FAILED", "reason": "REVERTED"})
+            return result
+        result["state"] = "CONFIRMED"
+        result.pop("reason", None)
+        result["confirmed_at"] = self._block_time(receipt["blockNumber"])
+        if result["outcome"] in ("HIT", "VOID"):
+            claim_id = f"claim:{result['round_nonce']}:refund"
+            amount = self._get_round(result["round_nonce"])["principal"]
+            self._claims[claim_id] = amount
+            result["claim_id"] = claim_id
+            result["claim_amount_wei"] = str(amount)
+        else:
+            result["pot_wei"] = str(self.pot_wei())
+        return result
+
+    def _claim_receipt(
+        self, result: dict[str, Any], receipt: dict[str, Any]
+    ) -> dict[str, Any]:
+        if _hex_value(receipt["status"]) != 1:
+            result.update({"state": "FAILED", "reason": "TRANSFER_REVERTED"})
+            return result
+        result["state"] = "CONFIRMED"
+        result.pop("reason", None)
+        result["confirmed_at"] = self._block_time(receipt["blockNumber"])
+        return result
 
     def _remember(self, result: dict[str, Any]) -> dict[str, Any]:
         self._actions[result["operation_key"]] = dict(result)
