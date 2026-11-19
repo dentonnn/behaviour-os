@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.24;
 
-import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
+import { ReentrancyGuard } from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 
 /// @title Behaviour OS local multi-round pull-claim vault
 /// @notice One vault address holds per-round deposited principal, an unallocated
@@ -47,10 +47,7 @@ contract BehaviourVault is ReentrancyGuard {
     mapping(uint256 => bool) public rewardAllocated;
 
     event RoundDeposited(
-        uint256 indexed roundNonce,
-        address indexed depositor,
-        uint256 principal,
-        uint256 chainId
+        uint256 indexed roundNonce, address indexed depositor, uint256 principal, uint256 chainId
     );
     event RoundSettled(
         uint256 indexed roundNonce,
@@ -118,9 +115,7 @@ contract BehaviourVault is ReentrancyGuard {
         Round storage round = _rounds[roundNonce];
         if (!round.exists) revert UnknownRound();
         if (round.settled) revert AlreadySettled();
-        if (
-            outcome != Outcome.HIT && outcome != Outcome.MISS && outcome != Outcome.VOID
-        ) {
+        if (outcome != Outcome.HIT && outcome != Outcome.MISS && outcome != Outcome.VOID) {
             revert InvalidOutcome();
         }
         uint256 principal = round.openPrincipal;
@@ -149,7 +144,7 @@ contract BehaviourVault is ReentrancyGuard {
         claimable[payee] = available - amount;
         totalOutstandingClaims -= amount;
 
-        (bool ok,) = payable(payee).call{value: amount}("");
+        (bool ok,) = payable(payee).call{ value: amount }("");
         if (!ok) revert ClaimTransferFailed();
         emit ClaimWithdrawn(msg.sender, payee, amount);
     }

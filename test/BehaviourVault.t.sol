@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.24;
 
-import {Test} from "forge-std/Test.sol";
+import { Test } from "forge-std/Test.sol";
 
-import {BehaviourVault} from "../src/BehaviourVault.sol";
+import { BehaviourVault } from "../src/BehaviourVault.sol";
 
 contract RejectingPayee {
     receive() external payable {
@@ -24,7 +24,7 @@ contract BehaviourVaultTest is Test {
     }
 
     function _deposit(uint256 nonce, uint256 amount) internal {
-        vault.deposit{value: amount}(nonce);
+        vault.deposit{ value: amount }(nonce);
     }
 
     function _settle(uint256 nonce, BehaviourVault.Outcome outcome) internal {
@@ -61,18 +61,18 @@ contract BehaviourVaultTest is Test {
         vm.deal(stranger, 10 ether);
         vm.prank(stranger);
         vm.expectRevert(BehaviourVault.NotDepositor.selector);
-        vault.deposit{value: 1 ether}(1);
+        vault.deposit{ value: 1 ether }(1);
     }
 
     function testZeroAndNonIncreasingDepositsFail() public {
         vm.expectRevert(BehaviourVault.ZeroDeposit.selector);
-        vault.deposit{value: 0}(1);
+        vault.deposit{ value: 0 }(1);
 
         _deposit(1, 1 ether);
         vm.expectRevert(BehaviourVault.NonIncreasingNonce.selector);
-        vault.deposit{value: 1 ether}(1);
+        vault.deposit{ value: 1 ether }(1);
         vm.expectRevert(BehaviourVault.NonIncreasingNonce.selector);
-        vault.deposit{value: 1 ether}(0);
+        vault.deposit{ value: 1 ether }(0);
     }
 
     function testDepositRecordsRoundAndEmitsIdentity() public {
@@ -177,7 +177,7 @@ contract BehaviourVaultTest is Test {
         RejectingPayee rejecter = new RejectingPayee();
         BehaviourVault rejectingVault =
             new BehaviourVault(address(this), address(rejecter), settler);
-        rejectingVault.deposit{value: 4 ether}(1);
+        rejectingVault.deposit{ value: 4 ether }(1);
 
         vm.prank(settler);
         rejectingVault.settle(1, BehaviourVault.Outcome.HIT);
@@ -226,7 +226,7 @@ contract BehaviourVaultTest is Test {
         RejectingPayee rejecter = new RejectingPayee();
         BehaviourVault rejectingVault =
             new BehaviourVault(address(this), address(rejecter), settler);
-        rejectingVault.deposit{value: 3 ether}(1);
+        rejectingVault.deposit{ value: 3 ether }(1);
         vm.prank(settler);
         rejectingVault.settle(1, BehaviourVault.Outcome.HIT);
 
@@ -236,7 +236,7 @@ contract BehaviourVaultTest is Test {
         assertEq(rejectingVault.claimable(address(rejecter)), 3 ether, "claim survives");
         assertEq(rejectingVault.totalOutstandingClaims(), 3 ether);
 
-        rejectingVault.deposit{value: 2 ether}(2);
+        rejectingVault.deposit{ value: 2 ether }(2);
         vm.prank(settler);
         rejectingVault.settle(2, BehaviourVault.Outcome.MISS);
         assertEq(rejectingVault.unallocatedPot(), 2 ether);
@@ -333,7 +333,7 @@ contract BehaviourVaultTest is Test {
         address donor = makeAddr("donor");
         vm.deal(donor, 5 ether);
         vm.prank(donor);
-        (bool ok,) = address(vault).call{value: 5 ether}("");
+        (bool ok,) = address(vault).call{ value: 5 ether }("");
         assertTrue(ok);
 
         assertEq(address(vault).balance, 5 ether);
@@ -358,8 +358,8 @@ contract BehaviourVaultTest is Test {
 
         vault.claim(500_000_000_000_000_001);
 
-        uint256 backed = vault.totalOpenPrincipal() + vault.unallocatedPot()
-            + vault.totalOutstandingClaims();
+        uint256 backed =
+            vault.totalOpenPrincipal() + vault.unallocatedPot() + vault.totalOutstandingClaims();
         assertEq(address(vault).balance, backed);
         assertEq(vault.surplus(), 0);
         assertEq(vault.totalOpenPrincipal(), 0);
@@ -371,7 +371,7 @@ contract BehaviourVaultTest is Test {
         _deposit(5, 1 ether);
         assertEq(vault.lastRoundNonce(), 5);
         vm.expectRevert(BehaviourVault.NonIncreasingNonce.selector);
-        vault.deposit{value: 1 ether}(4);
+        vault.deposit{ value: 1 ether }(4);
         _deposit(6, 1 ether);
         assertEq(vault.lastRoundNonce(), 6);
     }

@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.24;
 
-import {Test} from "forge-std/Test.sol";
+import { Test } from "forge-std/Test.sol";
 
-import {BehaviourVault} from "../src/BehaviourVault.sol";
+import { BehaviourVault } from "../src/BehaviourVault.sol";
 
 contract VaultHandler is Test {
     BehaviourVault public vault;
@@ -27,7 +27,7 @@ contract VaultHandler is Test {
         uint256 amount = bound(amountSeed, 1, 1 ether);
         uint256 nonce = nextNonce++;
         vm.prank(depositor);
-        vault.deposit{value: amount}(nonce);
+        vault.deposit{ value: amount }(nonce);
         openNonces.push(nonce);
     }
 
@@ -63,7 +63,7 @@ contract VaultHandler is Test {
         address donor = address(0xD0);
         vm.deal(donor, amount);
         vm.prank(donor);
-        (bool ok,) = address(vault).call{value: amount}("");
+        (bool ok,) = address(vault).call{ value: amount }("");
         require(ok, "donation rejected");
     }
 }
@@ -79,8 +79,8 @@ contract BehaviourVaultInvariantTest is Test {
     }
 
     function invariant_nativeBalanceIsFullyBacked() public view {
-        uint256 backed = vault.totalOpenPrincipal() + vault.unallocatedPot()
-            + vault.totalOutstandingClaims();
+        uint256 backed =
+            vault.totalOpenPrincipal() + vault.unallocatedPot() + vault.totalOutstandingClaims();
         assertGe(address(vault).balance, backed, "solvency invariant");
         assertEq(vault.surplus(), address(vault).balance - backed, "surplus identity");
     }

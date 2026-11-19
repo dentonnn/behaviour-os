@@ -158,3 +158,61 @@ def test_engine_rejects_deposit_that_does_not_match_the_quote(engine_and_port):
         engine.settle(local_date=DAY1, request_id="settle")
     assert raised.value.code == "FUNDING_MISMATCH"
     assert port.accounting()["open_principal_wei"] == "5"
+
+
+def _structured(result) -> dict:
+    if result.structured_content is not None:
+        return result.structured_content
+    import json
+
+    return json.loads(result.content[0].text)
+
+
+def test_mcp_tool_boundary_walkthrough_through_anvil(engine_and_port):
+    import asyncio
+
+    from behaviour_os.mcp_server import build_server
+
+    url, engine, port, clock = engine_and_port
+    payee = port.identity()["payee"]
+
+    async def journey() -> None:
+        server = build_server(engine)
+        quote = _structured(
+            await server.call_tool(
+                "place_stake", {"local_date": DAY1, "request_id": "mcp-quote"}
+            )
+        )
+        assert quote["intent"]["signed"] is False
+        _set_chain_time(url, at(2030, 1, 1, 12))
+        tx_hash = port.send_deposit(quote["round"]["nonce"], int(quote["quote_wei"]))
+        funded = _structured(
+            await server.call_tool(
+                "place_stake",
+                {
+                    "local_date": DAY1,
+                    "request_id": "mcp-confirm",
+                    "tx_hash": tx_hash,
+                },
+            )
+        )
+        assert funded["coverage"]["state"] == "FUNDED"
+
+        await server.call_tool(
+            "check_in", {"local_date": DAY1, "steps": 250, "request_id": "mcp-ci"}
+        )
+        clock.set(at(2030, 1, 2, 0, 1))
+        settled = _structured(
+            await server.call_tool("settle", {"local_date": DAY1, "request_id": "mcp-s"})
+        )
+        assert settled["outcome"] == "HIT"
+        assert settled["claims"][0]["state"] == "OUTSTANDING"
+
+        claim_before = _balance(url, payee)
+        claimed = _structured(
+            await server.call_tool("claim", {"request_id": "mcp-c"})
+        )
+        assert claimed["outstanding"] == []
+        assert _balance(url, payee) - claim_before == 10
+
+    asyncio.run(journey())
