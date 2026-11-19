@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from behaviour_os.ports import FakeChainPort
-from behaviour_os.timeutil import utc_iso
 from tests.support import FakeCorosPort, MutableClock, at, make_engine
 
 WALLET = "0xDenton0000000000000000000000000000000001"
@@ -135,25 +134,6 @@ def test_recover_resumes_a_claim_intent_that_crashed_before_update(tmp_path):
     settled = engine.settle(local_date="2026-11-18", request_id="settle")
     claim = settled["claims"][0]
     operation_key = f"claim:{claim['claim_id']}"
-    now = utc_iso(clock.now())
-    with engine.repo.transaction() as conn:
-        action = dict(
-            conn.execute(
-                "SELECT * FROM chain_actions WHERE operation_key = 'settle:2026-11-18'"
-            ).fetchone()
-        )
-        conn.execute(
-            "INSERT INTO chain_actions (operation_key, local_date, round_nonce, kind,"
-            " intent_json, state, attempts, updated_at) VALUES (?, ?, ?, 'CLAIM', ?,"
-            " 'QUEUED', 0, ?)",
-            (
-                operation_key,
-                "2026-11-18",
-                action["round_nonce"],
-                '{"claim_id": "%s", "payee": "%s"}' % (claim["claim_id"], WALLET),
-                now,
-            ),
-        )
     chain.claim(operation_key, claim["claim_id"], WALLET, at=at(2026, 11, 19, 0, 2))
 
     restarted = make_engine(tmp_path, clock, chain=chain)

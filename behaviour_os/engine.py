@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import json
+import threading
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
@@ -39,6 +40,14 @@ COVERAGE_WARNINGS = {
 }
 
 RULE_VERSION = "bos-rules-v1"
+
+_OPERATION_LOCKS: dict[tuple[str, str], threading.Lock] = {}
+_OPERATION_LOCKS_GUARD = threading.Lock()
+
+
+def _operation_lock(path: str, operation_key: str) -> threading.Lock:
+    with _OPERATION_LOCKS_GUARD:
+        return _OPERATION_LOCKS.setdefault((path, operation_key), threading.Lock())
 
 
 def _require_positive_int(value: Any, code: str, field: str) -> int:
@@ -81,6 +90,9 @@ class Engine:
 
     def _today(self) -> date:
         return local_date_of(self._now())
+
+    def _lock_for(self, operation_key: str) -> threading.Lock:
+        return _operation_lock(self.repo.path, operation_key)
 
     @staticmethod
     def _local_date(value: str) -> date:
@@ -404,13 +416,35 @@ class Engine:
             ),
         )
 
-    def _advance(self, conn) -> None:
+    def _queue_claim(self, conn, claim_row, now) -> None:
+        operation_key = f"claim:{claim_row['claim_id']}"
+        intent = {
+            "kind": "CLAIM",
+            "claim_id": claim_row["claim_id"],
+            "payee": claim_row["payee"],
+            "amount_wei": claim_row["amount_wei"],
+        }
+        conn.execute(
+            "INSERT OR IGNORE INTO chain_actions"
+            " (operation_key, local_date, round_nonce, kind, intent_json, state,"
+            "  attempts, updated_at)"
+            " VALUES (?, ?, ?, 'CLAIM', ?, 'QUEUED', 0, ?)",
+            (
+                operation_key,
+                claim_row["local_date"],
+                claim_row["round_nonce"],
+                json.dumps(intent, sort_keys=True),
+                utc_iso(now),
+            ),
+        )
+
+    def _advance(self, conn, now=None) -> None:
         first = conn.execute(
             "SELECT MIN(effective_date) AS first_date FROM config_versions"
         ).fetchone()["first_date"]
         if first is None:
             return
-        today = self._today()
+        today = local_date_of(now) if now is not None else self._today()
         day = parse_date(first)
         while day <= today:
             commitment = conn.execute(
@@ -424,8 +458,13 @@ class Engine:
                 self._ensure_round(conn, day, commitment)
             if day < today:
                 self._refresh_funding(conn, day)
-                if self._evaluation_for(conn, day) is None:
+                evaluation = self._evaluation_for(conn, day)
+                if evaluation is None:
                     self._evaluate_day(conn, day, commitment)
+                else:
+                    self._queue_settlement(
+                        conn, day, commitment, evaluation["outcome"]
+                    )
             day += timedelta(days=1)
 
     def _refresh_funding(self, conn, day: date):
@@ -930,6 +969,11 @@ class Engine:
                         utc_iso(now),
                     ),
                 )
+                claim_row = conn.execute(
+                    "SELECT * FROM claims WHERE claim_id = ?", (claim_id,)
+                ).fetchone()
+                if claim_row is not None:
+                    self._queue_claim(conn, claim_row, now)
         if action_row["kind"] == "CLAIM":
             conn.execute(
                 "UPDATE claims SET state = ?, tx_hash = ?, updated_at = ?"
@@ -961,7 +1005,7 @@ class Engine:
                 )
             if now >= cutoff_at(day):
                 raise DomainError("AFTER_CUTOFF", "the cutoff for this local date has passed")
-            self._advance(conn)
+            self._advance(conn, now=now)
             commitment = conn.execute(
                 "SELECT * FROM commitments WHERE local_date = ?", (iso_date(day),)
             ).fetchone()
@@ -1037,6 +1081,11 @@ class Engine:
     def settle(self, local_date: str, request_id: str) -> dict[str, Any]:
         day = self._local_date(local_date)
         payload = {"local_date": iso_date(day)}
+        operation_key = f"settle:{iso_date(day)}"
+        with self._lock_for(operation_key):
+            return self._settle_serialized(day, request_id, payload, operation_key)
+
+    def _settle_serialized(self, day, request_id, payload, operation_key):
         with self.repo.transaction() as conn:
             replayed = self._replay_or_conflict(conn, request_id, "settle", payload)
             if replayed is not None:
@@ -1064,7 +1113,6 @@ class Engine:
                 raise DomainError(
                     "NO_FUNDED_ROUND", "there is no funded round to settle for this date"
                 )
-            operation_key = f"settle:{iso_date(day)}"
             intent = {
                 "kind": "SETTLE",
                 "outcome": evaluation["outcome"],
@@ -1215,25 +1263,38 @@ class Engine:
                 " ORDER BY updated_at, operation_key"
             ).fetchall()
         for row in rows:
-            intent = json.loads(row["intent_json"])
-            if row["kind"] == "SETTLE":
-                result = self.chain.settle(
-                    row["operation_key"],
-                    row["round_nonce"],
-                    intent["outcome"],
-                    at=now,
-                )
-            else:
-                result = self.chain.claim(
-                    row["operation_key"], intent["claim_id"], intent["payee"], at=now
-                )
-            with self.repo.transaction() as conn:
-                action = conn.execute(
-                    "SELECT * FROM chain_actions WHERE operation_key = ?",
-                    (row["operation_key"],),
-                ).fetchone()
-                self._apply_action_result(conn, action, result, now)
-            processed.append(result)
+            with self._lock_for(row["operation_key"]):
+                with self.repo.transaction() as conn:
+                    current = conn.execute(
+                        "SELECT * FROM chain_actions WHERE operation_key = ?",
+                        (row["operation_key"],),
+                    ).fetchone()
+                if current is None or current["state"] not in (
+                    "QUEUED",
+                    "SUBMITTED",
+                    "UNCERTAIN",
+                    "FAILED",
+                ):
+                    continue
+                intent = json.loads(current["intent_json"])
+                if current["kind"] == "SETTLE":
+                    result = self.chain.settle(
+                        current["operation_key"],
+                        current["round_nonce"],
+                        intent["outcome"],
+                        at=now,
+                    )
+                else:
+                    result = self.chain.claim(
+                        current["operation_key"], intent["claim_id"], intent["payee"], at=now
+                    )
+                with self.repo.transaction() as conn:
+                    action = conn.execute(
+                        "SELECT * FROM chain_actions WHERE operation_key = ?",
+                        (current["operation_key"],),
+                    ).fetchone()
+                    self._apply_action_result(conn, action, result, now)
+                processed.append(result)
         return processed
 
     def recover(self) -> dict[str, Any]:
@@ -1257,6 +1318,10 @@ class Engine:
                         "state": status.get("state"),
                     }
                 )
+            for claim in conn.execute(
+                "SELECT * FROM claims WHERE state = 'OUTSTANDING'"
+            ).fetchall():
+                self._queue_claim(conn, claim, now)
             self._advance(conn)
         processed = self.process_pending_effects(now)
         return {
