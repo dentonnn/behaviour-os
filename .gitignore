@@ -10,4 +10,4 @@ dist/
 *.log
 .secrets/
 codex-final-message.md
-codex-final-*.md
+codex-*.md
