@@ -805,12 +805,11 @@ class AnvilChainPort:
             return "GAS_UNFUNDED"
         if "nonce too low" in text:
             return "NONCE_CONSUMED"
-        if any(
-            marker in text
-            for marker in ("timed out", "timeout", "connection", "urlopen")
-        ):
-            return "BROADCAST_UNCERTAIN"
-        return "RPC_UNAVAILABLE"
+        # Any other send failure may have reached the node (network error,
+        # lost response, proxy error such as HTTP 503, timeout). The fate of
+        # the send is unknown, so it is UNCERTAIN until chain evidence is
+        # reconciled; it is never a retryable FAILED.
+        return "BROADCAST_UNCERTAIN"
 
     def _send_failure(
         self, result: dict[str, Any], exc: Exception
@@ -1009,6 +1008,34 @@ class AnvilChainPort:
             result["pot_wei"] = str(self._view("unallocatedPot"))
         return result
 
+    def _chain_identity_problem(
+        self, result: dict[str, Any]
+    ) -> tuple[str, str, str | None] | None:
+        """Return a terminal identity problem, or None when identity is intact.
+
+        The stored chain ID is immutable: a mismatch never overwrites it. The
+        vault's immutable chainId() is checked alongside the live chain ID so a
+        switch between them stops the action for operator review.
+        """
+        try:
+            current_chain = _hex_value(self.rpc.call("eth_chainId"))
+            vault_chain = self._vault_chain_id()
+        except AnvilRpcError as exc:
+            return ("UNCERTAIN", "RPC_UNAVAILABLE", str(exc))
+        stored_chain = result.get("chain_id")
+        if stored_chain is None:
+            if vault_chain is None:
+                return ("UNCERTAIN", "VAULT_IDENTITY_UNAVAILABLE", None)
+            expected_chain = vault_chain
+            result["chain_id"] = str(expected_chain)
+        else:
+            expected_chain = int(stored_chain)
+        if vault_chain is not None and expected_chain != vault_chain:
+            return ("MISMATCH", "WRONG_CHAIN_ID", None)
+        if current_chain != expected_chain:
+            return ("MISMATCH", "WRONG_CHAIN_ID", None)
+        return None
+
     def _finalize(
         self, result: dict[str, Any], receipt: dict[str, Any]
     ) -> dict[str, Any]:
@@ -1032,56 +1059,20 @@ class AnvilChainPort:
                 }
             )
             return updated
-        try:
-            current_chain = _hex_value(self.rpc.call("eth_chainId"))
-            vault_chain = self._vault_chain_id()
-        except AnvilRpcError as exc:
+        problem = self._chain_identity_problem(updated)
+        if problem is not None:
+            state, reason, detail = problem
             updated.update(
                 {
-                    "state": "UNCERTAIN",
-                    "reason": "RPC_UNAVAILABLE",
-                    "detail": str(exc),
-                }
-            )
-            return updated
-        stored_chain = updated.get("chain_id")
-        if stored_chain is None:
-            if vault_chain is None:
-                updated.update(
-                    {
-                        "state": "UNCERTAIN",
-                        "reason": "VAULT_IDENTITY_UNAVAILABLE",
-                        "confirmations": self._confirmation_depth_safe(
-                            updated["block_number"]
-                        ),
-                    }
-                )
-                return updated
-            expected_chain = vault_chain
-            updated["chain_id"] = str(expected_chain)
-        else:
-            expected_chain = int(stored_chain)
-        if vault_chain is not None and expected_chain != vault_chain:
-            updated.update(
-                {
-                    "state": "MISMATCH",
-                    "reason": "WRONG_CHAIN_ID",
+                    "state": state,
+                    "reason": reason,
                     "confirmations": self._confirmation_depth_safe(
                         updated["block_number"]
                     ),
                 }
             )
-            return updated
-        if current_chain != expected_chain:
-            updated.update(
-                {
-                    "state": "MISMATCH",
-                    "reason": "WRONG_CHAIN_ID",
-                    "confirmations": self._confirmation_depth_safe(
-                        updated["block_number"]
-                    ),
-                }
-            )
+            if detail is not None:
+                updated["detail"] = detail
             return updated
         try:
             mismatch = self._verify_expected_event(updated, receipt)
@@ -1102,6 +1093,10 @@ class AnvilChainPort:
             )
             if reason in ("ONCHAIN_OUTCOME_MISMATCH", "ONCHAIN_REWARD_MISMATCH"):
                 updated.update({"state": "MISMATCH", "reason": reason})
+            elif reason == "RPC_UNAVAILABLE":
+                # Evidence was mined but could not be verified this time; the
+                # outcome is unknown, so it must stay reconcilable, not FAILED.
+                updated.update({"state": "UNCERTAIN", "reason": reason})
             else:
                 updated.update({"state": "FAILED", "reason": reason})
             return updated
@@ -1109,6 +1104,18 @@ class AnvilChainPort:
         updated["confirmations"] = depth
         if depth < self.confirmations:
             updated.update({"state": "PENDING", "reason": "AWAITING_CONFIRMATIONS"})
+            return updated
+        # Clause 3: identity is verified again after the confirmation depth is
+        # reached, and therefore on every reconcile-finalize, not only before
+        # the wait. A mid-confirmation identity change stops the action.
+        problem = self._chain_identity_problem(updated)
+        if problem is not None:
+            state, reason, detail = problem
+            updated.update(
+                {"state": state, "reason": reason, "confirmations": depth}
+            )
+            if detail is not None:
+                updated["detail"] = detail
             return updated
         try:
             canonical = self.rpc.call(
@@ -1205,7 +1212,19 @@ class AnvilChainPort:
             )
             return updated
         updated["principal_wei"] = str(round_view["principal"])
-        log = self._find_event(_ROUND_SETTLED_TOPIC, int(result["round_nonce"]))
+        try:
+            log = self._find_event(
+                _ROUND_SETTLED_TOPIC, int(result["round_nonce"])
+            )
+        except AnvilRpcError as exc:
+            updated.update(
+                {
+                    "state": "UNCERTAIN",
+                    "reason": "RPC_UNAVAILABLE",
+                    "detail": str(exc),
+                }
+            )
+            return updated
         if log is None:
             updated.update({"state": "UNCERTAIN", "reason": "NO_RECEIPT"})
             return updated
@@ -1245,7 +1264,17 @@ class AnvilChainPort:
         self, result: dict[str, Any], reward_id: int, amount_wei: int
     ) -> dict[str, Any]:
         updated = dict(result)
-        log = self._find_event(_REWARD_ALLOCATED_TOPIC, reward_id)
+        try:
+            log = self._find_event(_REWARD_ALLOCATED_TOPIC, reward_id)
+        except AnvilRpcError as exc:
+            updated.update(
+                {
+                    "state": "UNCERTAIN",
+                    "reason": "RPC_UNAVAILABLE",
+                    "detail": str(exc),
+                }
+            )
+            return updated
         if log is None:
             updated.update({"state": "UNCERTAIN", "reason": "NO_RECEIPT"})
             return updated
@@ -1407,6 +1436,48 @@ class AnvilChainPort:
             return self._remember(self._await_and_finalize(pending))
         return pending
 
+    def _transaction_in_flight(self, tx_hash: str) -> bool:
+        try:
+            return (
+                self.rpc.call("eth_getTransactionByHash", [tx_hash]) is not None
+            )
+        except AnvilRpcError:
+            # If in-flight status cannot be excluded, never broadcast.
+            return True
+
+    def _rebroadcast_identical(
+        self, action: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Replay the frozen signed transaction, preserving its identity."""
+        stored_hash = str(action.get("tx_hash") or "").lower()
+
+        def verify(signed: dict[str, Any]) -> None:
+            if str(signed.get("tx_hash", "")).lower() != stored_hash:
+                raise AnvilRpcError(
+                    "recovery changed the frozen transaction identity"
+                )
+
+        submission = self._prepare_and_send(
+            self._signing_key(action),
+            self.vault,
+            0,
+            action.get("data") or self._action_data(action),
+            gas=int(action.get("gas") or 250_000),
+            nonce=int(action["nonce"]),
+            gas_price=(
+                int(action["gas_price"])
+                if action.get("gas_price") is not None
+                else None
+            ),
+            before_broadcast=verify,
+        )
+        updated = dict(action)
+        updated.update(self._submission_fields(submission))
+        updated.update({"state": "PENDING", "reason": None})
+        updated.pop("recovery", None)
+        self._remember(updated)
+        return updated
+
     def _verify_confirmed(self, action: dict[str, Any]) -> dict[str, Any]:
         block_number = action.get("block_number")
         block_hash = action.get("block_hash")
@@ -1422,11 +1493,23 @@ class AnvilChainPort:
             block_hash
         ).lower():
             updated = dict(action)
-            old_tx = updated.get("tx_hash")
-            if old_tx:
-                updated.setdefault("superseded_tx_hashes", []).append(old_tx)
+            tx_hash = updated.get("tx_hash")
+            # Transaction identity is part of the frozen intent. A hash that
+            # re-mined into a different block is still the original; recognise
+            # it and finalize instead of discarding it for a fresh nonce.
+            if tx_hash:
+                try:
+                    receipt = self.rpc.call(
+                        "eth_getTransactionReceipt", [tx_hash]
+                    )
+                except AnvilRpcError:
+                    receipt = None
+                if receipt is not None:
+                    try:
+                        return self._remember(self._finalize(updated, receipt))
+                    except AnvilRpcError:
+                        pass
             for key in (
-                "tx_hash",
                 "receipt",
                 "block_number",
                 "block_hash",
@@ -1439,7 +1522,6 @@ class AnvilChainPort:
                     "state": "UNCERTAIN",
                     "reason": "REORG_ROLLBACK",
                     "resubmit_ready": True,
-                    "submitted_at": 0.0,
                 }
             )
             return self._remember(updated)
@@ -1485,9 +1567,6 @@ class AnvilChainPort:
             )
             if current.get("state") not in _IN_FLIGHT_STATES:
                 return current
-            receipt = None
-            reconciled = None
-            pending = None
             tx_hash = current.get("tx_hash")
             if tx_hash:
                 try:
@@ -1495,57 +1574,76 @@ class AnvilChainPort:
                 except AnvilRpcError:
                     current["recovery"] = "AWAITING_RECONCILIATION"
                     return dict(current)
-                if receipt is None:
+                if receipt is not None:
                     try:
-                        _pending, latest = self._sender_nonces(current)
+                        return self._remember(self._finalize(current, receipt))
                     except AnvilRpcError:
-                        return dict(current)
-                    stored_nonce = current.get("nonce")
-                    if stored_nonce is not None and latest > int(stored_nonce):
-                        try:
-                            reconciled = self._reconcile_without_receipt(current)
-                        except AnvilRpcError:
-                            reconciled = None
-                        if reconciled is None:
-                            current.update(
-                                {
-                                    "state": "FAILED",
-                                    "reason": "NONCE_CONSUMED_UNRECONCILED",
-                                }
-                            )
-                            return self._remember(current)
-                    elif stored_nonce is None:
-                        # Without a recorded nonce a replacement could consume a
-                        # second nonce and double-send; keep it visible as uncertain.
                         current["recovery"] = "AWAITING_RECONCILIATION"
                         return dict(current)
-                    else:
-                        submitted_at = float(current.get("submitted_at") or 0)
-                        if time.time() - submitted_at >= self.replacement_after:
-                            pending = self._replace_locked(current)
-                        else:
-                            current["recovery"] = "AWAITING_RECONCILIATION"
-                            return dict(current)
-            elif current.get("resubmit_ready") or current.get(
+                try:
+                    _pending, latest = self._sender_nonces(current)
+                except AnvilRpcError:
+                    current["recovery"] = "AWAITING_RECONCILIATION"
+                    return dict(current)
+                stored_nonce = current.get("nonce")
+                if stored_nonce is None:
+                    # Without a recorded nonce a replacement could consume a
+                    # second nonce and double-send; keep it visible as uncertain.
+                    current["recovery"] = "AWAITING_RECONCILIATION"
+                    return dict(current)
+                stored_nonce = int(stored_nonce)
+                if latest > stored_nonce:
+                    try:
+                        reconciled = self._reconcile_without_receipt(current)
+                    except AnvilRpcError:
+                        reconciled = None
+                    if reconciled is not None:
+                        return self._remember(reconciled)
+                    # The nonce is consumed but the evidence is not visible yet.
+                    # This is an unknown outcome, never a retryable FAILED.
+                    current.update(
+                        {
+                            "state": "UNCERTAIN",
+                            "reason": current.get("reason") or "NO_RECEIPT",
+                            "recovery": "AWAITING_RECONCILIATION",
+                        }
+                    )
+                    return self._remember(current)
+                if self._transaction_in_flight(tx_hash):
+                    current["recovery"] = "AWAITING_RECONCILIATION"
+                    return dict(current)
+                if current.get("state") == "SUBMITTED":
+                    # Signed but not known to be on the chain: reproduce the
+                    # identical transaction (same nonce and gas pricing), never
+                    # a new hash.
+                    try:
+                        pending = self._rebroadcast_identical(current)
+                    except AnvilRpcError as exc:
+                        current["recovery"] = "AWAITING_RECONCILIATION"
+                        return self._remember(self._send_failure(current, exc))
+                    return self._remember(self._await_and_finalize(pending))
+                submitted_at = float(current.get("submitted_at") or 0)
+                if (
+                    current.get("resubmit_ready")
+                    or current.get("reason") == "REORG_ROLLBACK"
+                    or time.time() - submitted_at >= self.replacement_after
+                ):
+                    # The documented replacement path: the original is neither
+                    # mined nor in flight, so a superseding hash is recorded.
+                    pending = self._replace_locked(current)
+                    if pending.get("state") in ("PENDING", "SUBMITTED"):
+                        return self._remember(self._await_and_finalize(pending))
+                    return self._remember(pending)
+                current["recovery"] = "AWAITING_RECONCILIATION"
+                return dict(current)
+            if current.get("resubmit_ready") or current.get(
                 "reason"
             ) == "REORG_ROLLBACK":
                 pending = self._replace_locked(current, fresh_nonce=True)
-            else:
-                return dict(current)
-
-        if receipt is not None:
-            try:
-                return self._remember(self._finalize(current, receipt))
-            except AnvilRpcError:
-                current["recovery"] = "AWAITING_RECONCILIATION"
-                return dict(current)
-        if reconciled is not None:
-            return self._remember(reconciled)
-        if pending is not None:
-            if pending.get("state") in ("PENDING", "SUBMITTED"):
-                return self._remember(self._await_and_finalize(pending))
-            return self._remember(pending)
-        return dict(current)
+                if pending.get("state") in ("PENDING", "SUBMITTED"):
+                    return self._remember(self._await_and_finalize(pending))
+                return self._remember(pending)
+            return dict(current)
 
     def _remember(self, result: dict[str, Any]) -> dict[str, Any]:
         self._actions[result["operation_key"]] = dict(result)
