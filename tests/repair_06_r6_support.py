@@ -32,6 +32,7 @@ class ReorgRpc:
         self.tx_hash = str(live_receipt["transactionHash"])
         self.mode = "canonical"
         self.replacement: dict | None = None
+        self.broadcasts = 0
 
     def reorg(self, mode: str) -> "ReorgRpc":
         self.mode = mode
@@ -61,6 +62,8 @@ class ReorgRpc:
 
     def call(self, method: str, params=None):
         params = params or []
+        if method == "eth_sendRawTransaction":
+            self.broadcasts += 1
         if self.mode != "canonical":
             if method == "eth_getBlockByNumber" and params:
                 try:
