@@ -35,7 +35,7 @@ class BarrierChain(FakeChainPort):
 class DelayedFailureClaimChain(FakeChainPort):
     """Record a failed first claim, then pause before returning it to the worker."""
 
-    def __init__(self, *args, timeout: float = 5.0, **kwargs) -> None:
+    def __init__(self, *args, timeout: float = 30.0, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self.timeout = timeout
         self.claim_calls = 0
@@ -51,7 +51,12 @@ class DelayedFailureClaimChain(FakeChainPort):
             self.set_mode(claim="failed")
             result = super().claim(operation_key, claim_id, payee, at=at)
             self.failure_ready.set()
-            self.release_failure.wait(self.timeout)
+            if not self.release_failure.wait(self.timeout):
+                raise AssertionError(
+                    "release_failure.wait timed out after "
+                    f"{self.timeout}s: the manual claim never released the "
+                    "paused automatic failure"
+                )
             return result
         self.set_mode(claim="confirmed")
         return super().claim(operation_key, claim_id, payee, at=at)
@@ -186,6 +191,7 @@ def _run_concurrently(call):
         thread.start()
     for thread in threads:
         thread.join(10)
+        assert not thread.is_alive(), "concurrent worker did not finish within 10s"
     return results, errors
 
 
