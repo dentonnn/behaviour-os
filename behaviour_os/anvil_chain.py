@@ -60,6 +60,11 @@ _ROUND_TYPE = "(uint256,uint256,uint256,address,uint8,bool,bool)"
 _OUTCOME_CODES = {"HIT": 1, "MISS": 2, "VOID": 3}
 _OUTCOME_NAMES = {1: "HIT", 2: "MISS", 3: "VOID"}
 _IN_FLIGHT_STATES = ("PENDING", "UNCERTAIN", "SUBMITTED")
+_LOGICAL_ID_FIELDS = {
+    "SETTLE": "round_nonce",
+    "CLAIM": "claim_id",
+    "REWARD": "reward_id",
+}
 
 CONFIRMATION_DEPTH = 2
 DEFAULT_RECEIPT_TIMEOUT = 2.0
@@ -268,6 +273,7 @@ class AnvilChainPort:
         self.confirmation_timeout = float(confirmation_timeout)
         self.replacement_after = float(replacement_after)
         self._send_lock = threading.RLock()
+        self._state_lock = threading.Lock()
         self._actions: dict[str, dict[str, Any]] = {}
         self._claims: dict[str, int] = {}
         self.state_path = Path(state_path) if state_path is not None else None
@@ -375,12 +381,12 @@ class AnvilChainPort:
             "round_nonce": round_nonce,
             "outcome": outcome,
         }
-        with self._send_lock:
+        with self._serialized_region(operation_key):
             guarded = self._replay_guard(operation_key)
             if guarded is not None:
                 return guarded
             guarded = self._logical_replay_guard(
-                "SETTLE", "round_nonce", round_nonce, operation_key, include_final=False
+                "SETTLE", "round_nonce", round_nonce, operation_key
             )
             if guarded is not None:
                 return guarded
@@ -444,12 +450,12 @@ class AnvilChainPort:
             "claim_id": claim_id,
             "payee": payee,
         }
-        with self._send_lock:
+        with self._serialized_region(operation_key):
             guarded = self._replay_guard(operation_key)
             if guarded is not None:
                 return guarded
             guarded = self._logical_replay_guard(
-                "CLAIM", "claim_id", claim_id, operation_key, include_final=False
+                "CLAIM", "claim_id", claim_id, operation_key
             )
             if guarded is not None:
                 return guarded
@@ -512,12 +518,12 @@ class AnvilChainPort:
             "reward_id": reward_id,
             "amount_wei": str(amount_wei),
         }
-        with self._send_lock:
+        with self._serialized_region(operation_key):
             guarded = self._replay_guard(operation_key)
             if guarded is not None:
                 return guarded
             guarded = self._logical_replay_guard(
-                "REWARD", "reward_id", reward_id, operation_key, include_final=True
+                "REWARD", "reward_id", reward_id, operation_key
             )
             if guarded is not None:
                 return guarded
@@ -1561,6 +1567,15 @@ class AnvilChainPort:
             return self._remember(updated)
         return dict(action)
 
+    def _serialized_region(self, operation_key: str):
+        """One serialized region per logical ID around guard, send and register.
+
+        Guard checks may only run while this region is held, so a second key
+        carrying the same logical ID cannot pass the lookup and broadcast its
+        own transaction before the first registers its in-flight action.
+        """
+        return self._send_lock
+
     def _replay_guard(self, operation_key: str) -> dict[str, Any] | None:
         """Return the cached result a replay must honour, or None to retry."""
         existing = self._actions.get(operation_key)
@@ -1576,19 +1591,28 @@ class AnvilChainPort:
         field: str,
         value: Any,
         operation_key: str,
-        *,
-        include_final: bool,
     ) -> dict[str, Any] | None:
-        """Return the first action for a logical ID, whatever key carried it."""
+        """Return the recorded action a logical-ID replay must honour.
+
+        One state table applies to every action surface:
+
+        - an in-flight record (PENDING/SUBMITTED/UNCERTAIN) is reconciled and
+          returned with its existing hash, never re-broadcast;
+        - a terminal FAILED record allows an honest retry;
+        - every other recorded state (CONFIRMED, MISMATCH, operator-review
+          stops) is returned verbatim, so the first final result is never lost.
+        """
         for key, action in self._actions.items():
             if key == operation_key or action.get("kind") != kind:
                 continue
             if str(action.get(field)) != str(value):
                 continue
-            if action.get("state") in _IN_FLIGHT_STATES:
+            state = action.get("state")
+            if state == "FAILED":
+                continue
+            if state in _IN_FLIGHT_STATES:
                 return self._reconcile_in_flight(action)
-            if include_final:
-                return dict(action)
+            return dict(action)
         return None
 
     @staticmethod
@@ -1794,9 +1818,89 @@ class AnvilChainPort:
             return self._remember(current)
 
     def _remember(self, result: dict[str, Any]) -> dict[str, Any]:
-        self._actions[result["operation_key"]] = dict(result)
-        self._persist()
-        return dict(result)
+        """Store an action unless it would rewrite an already-confirmed result.
+
+        CONFIRMED is write-once. Every writer of action state funnels through
+        here, so a late finalization, a stale receipt timeout, a reconciliation
+        or a recovery sweep touching a confirmed action returns the stored
+        confirmation verbatim instead of resampling or downgrading it. In-flight
+        actions still finalize normally; only confirmed results are frozen.
+        """
+        with self._state_lock:
+            existing = self._stored_confirmation(result)
+            if existing is not None:
+                key = existing["operation_key"]
+                if self._is_reorg_rollback(existing, result):
+                    # A reorg removed the block that carried the frozen
+                    # confirmation: the projection must roll back so recovery
+                    # can re-mine the same intent. Stale timers and late
+                    # finalizations are still refused below.
+                    self._actions[key] = dict(result)
+                    self._persist()
+                    return dict(result)
+                if self._is_remined(existing, result):
+                    # The same frozen transaction mined into a new canonical
+                    # block. Only the chain position moves; every behavioural
+                    # fact of the first confirmation is preserved verbatim.
+                    updated = dict(existing)
+                    for field in (
+                        "block_hash",
+                        "block_number",
+                        "confirmations",
+                        "confirmed_at",
+                    ):
+                        if result.get(field) is not None:
+                            updated[field] = result[field]
+                    self._actions[key] = updated
+                    self._persist()
+                    return dict(updated)
+                return dict(existing)
+            self._actions[result["operation_key"]] = dict(result)
+            self._persist()
+            return dict(result)
+
+    @staticmethod
+    def _is_reorg_rollback(
+        existing: dict[str, Any], result: dict[str, Any]
+    ) -> bool:
+        return (
+            existing.get("state") == "CONFIRMED"
+            and result.get("state") == "UNCERTAIN"
+            and result.get("reason") == "REORG_ROLLBACK"
+            and str(existing.get("tx_hash") or "").lower()
+            == str(result.get("tx_hash") or "").lower()
+        )
+
+    @staticmethod
+    def _is_remined(existing: dict[str, Any], result: dict[str, Any]) -> bool:
+        return (
+            existing.get("state") == "CONFIRMED"
+            and result.get("state") == "CONFIRMED"
+            and bool(existing.get("tx_hash"))
+            and str(existing.get("tx_hash")).lower()
+            == str(result.get("tx_hash") or "").lower()
+            and bool(result.get("block_hash"))
+            and str(result.get("block_hash")).lower()
+            != str(existing.get("block_hash") or "").lower()
+        )
+
+    def _stored_confirmation(
+        self, result: dict[str, Any]
+    ) -> dict[str, Any] | None:
+        existing = self._actions.get(result.get("operation_key"))
+        if existing is not None and existing.get("state") == "CONFIRMED":
+            return existing
+        kind = result.get("kind")
+        field = _LOGICAL_ID_FIELDS.get(kind)
+        if field is None:
+            return None
+        value = str(result.get(field))
+        for action in self._actions.values():
+            if action.get("kind") != kind or action.get("state") != "CONFIRMED":
+                continue
+            if str(action.get(field)) == value:
+                return action
+        return None
 
     def _persist(self) -> None:
         if self.state_path is None:

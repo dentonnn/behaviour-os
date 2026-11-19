@@ -404,6 +404,7 @@ class Engine:
             return "REWARD_RULE_UNCONFIGURED"
         required = (
             "allocation_id",
+            "local_date",
             "reward_id",
             "amount_wei",
             "pot_at_allocation_wei",
@@ -418,7 +419,10 @@ class Engine:
         if event is None:
             return "REWARD_INTENT_INVALID"
         if (
-            str(event["reward_id"]) != str(intent["reward_id"])
+            str(event["allocation_id"]) != str(intent["allocation_id"])
+            or str(event["local_date"]) != str(intent["local_date"])
+            or str(event["rule_version"]) != str(intent["rule_version"])
+            or str(event["reward_id"]) != str(intent["reward_id"])
             or str(event["amount_wei"]) != str(intent["amount_wei"])
             or (
                 event["pot_at_allocation_wei"] is not None

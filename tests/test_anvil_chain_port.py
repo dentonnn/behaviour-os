@@ -136,7 +136,7 @@ def test_void_settlement_credits_refund_claim(port):
     assert port.accounting()["unallocated_pot_wei"] == "0"
 
 
-def test_unknown_round_and_repeated_settlement_fail_without_value_movement(port):
+def test_unknown_round_fails_and_repeated_settlement_returns_first_result(port):
     unknown = port.settle("settle:99", 99, "HIT")
     assert unknown["state"] == "FAILED"
     assert unknown["reason"] == "UNKNOWN_ROUND"
@@ -146,10 +146,31 @@ def test_unknown_round_and_repeated_settlement_fail_without_value_movement(port)
     assert first["state"] == "CONFIRMED"
 
     repeated = port.settle("settle:1-again", 1, "MISS")
+    assert repeated == first
+    assert repeated["state"] == "CONFIRMED"
+    assert repeated["tx_hash"] == first["tx_hash"]
+    assert port.pot_wei() == "100"
+
+
+def test_fresh_port_reconciles_an_existing_settlement_from_chain(port, chain_env):
+    url, _, _ = chain_env
+    port.send_deposit(1, 100)
+    first = port.settle("settle:1", 1, "MISS")
+    assert first["state"] == "CONFIRMED"
+
+    fresh = AnvilChainPort(
+        rpc_url=url,
+        vault=port.vault,
+        depositor_key=ANVIL_ACCOUNTS[0][1],
+        settler_key=ANVIL_ACCOUNTS[1][1],
+        payee=ANVIL_ACCOUNTS[0][0],
+        abi=port.abi,
+        confirmations=1,
+    )
+    repeated = fresh.settle("settle:fresh", 1, "MISS")
     assert repeated["state"] == "CONFIRMED"
     assert repeated["reason"] == "RECONCILED_EXISTING"
     assert repeated["tx_hash"] == first["tx_hash"]
-    assert port.pot_wei() == "100"
 
 
 def test_claim_rejects_a_wrong_payee_before_sending(port):
@@ -165,7 +186,7 @@ def test_claim_rejects_a_wrong_payee_before_sending(port):
     assert port.accounting()["outstanding_claims_wei"] == "100"
 
 
-def test_claim_moves_exact_wei_to_the_fixed_payee_and_repeats_are_empty(
+def test_claim_moves_exact_wei_to_the_fixed_payee_and_replays_confirm(
     port, chain_env
 ):
     url, _, _ = chain_env
@@ -182,8 +203,22 @@ def test_claim_moves_exact_wei_to_the_fixed_payee_and_repeats_are_empty(
     assert port.accounting()["outstanding_claims_wei"] == "0"
 
     repeated = port.claim("claim:1-again", settled["claim_id"], payee)
-    assert repeated["state"] == "FAILED"
-    assert repeated["reason"] == "NO_OUTSTANDING_CLAIM"
+    assert repeated == claimed
+    assert repeated["state"] == "CONFIRMED"
+    assert repeated["tx_hash"] == claimed["tx_hash"]
+    assert _balance(url, payee) - before == 1_000_000_000_000_000_003
+
+    fresh = AnvilChainPort(
+        rpc_url=url,
+        vault=port.vault,
+        depositor_key=ANVIL_ACCOUNTS[0][1],
+        settler_key=ANVIL_ACCOUNTS[1][1],
+        payee=ANVIL_ACCOUNTS[0][0],
+        abi=port.abi,
+    )
+    empty = fresh.claim("claim:fresh", settled["claim_id"], payee)
+    assert empty["state"] == "FAILED"
+    assert empty["reason"] == "NO_OUTSTANDING_CLAIM"
     assert _balance(url, payee) - before == 1_000_000_000_000_000_003
 
 

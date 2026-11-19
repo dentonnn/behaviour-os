@@ -19,26 +19,30 @@ def test_hashless_settlement_reconciles_from_events_when_access_returns(chain_en
     settled = settle_round(port, 1, "HIT")
     assert settled["state"] == "CONFIRMED"
     operation_key = "settle-hashless-rpc-outage"
+    # A fresh port carries no local action for the settled round, so this
+    # exercises clause 8 (event reconstruction), not the write-once replay of
+    # an already-confirmed record.
+    recovery = reconnect(port, url, abi, confirmations=1, receipt_timeout=0.2)
 
-    original_find_event = port._find_event
+    original_find_event = recovery._find_event
 
     def unavailable(*_args, **_kwargs):
         raise AnvilRpcError("simulated event-fetch outage")
 
-    port._find_event = unavailable
+    recovery._find_event = unavailable
     try:
-        first = port.settle(operation_key, 1, "HIT")
+        first = recovery.settle(operation_key, 1, "HIT")
         assert first["state"] == "UNCERTAIN", first
         assert first["reason"] == "RPC_UNAVAILABLE"
         assert not first.get("tx_hash")
 
-        still_down = port.action_status(operation_key)
+        still_down = recovery.action_status(operation_key)
         assert still_down["state"] == "UNCERTAIN", still_down
         assert still_down.get("reason") == "RPC_UNAVAILABLE"
     finally:
-        port._find_event = original_find_event
+        recovery._find_event = original_find_event
 
-    recovered = port.action_status(operation_key)
+    recovered = recovery.action_status(operation_key)
 
     assert recovered["state"] == "CONFIRMED", recovered
     assert recovered["reason"] == "RECONCILED_EXISTING"
