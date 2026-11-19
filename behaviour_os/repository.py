@@ -40,7 +40,8 @@ CREATE TABLE IF NOT EXISTS observations (
     validation_status TEXT NOT NULL,
     source_timestamp TEXT,
     fixture_version TEXT,
-    external_id TEXT
+    external_id TEXT,
+    freshness TEXT
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS observations_external
@@ -145,6 +146,11 @@ class SQLiteRepository:
             ) from exc
         try:
             conn.executescript(SCHEMA)
+            columns = {
+                row[1] for row in conn.execute("PRAGMA table_info(observations)")
+            }
+            if "freshness" not in columns:
+                conn.execute("ALTER TABLE observations ADD COLUMN freshness TEXT")
             conn.commit()
         except sqlite3.Error as exc:
             raise OperationalBlocker(
