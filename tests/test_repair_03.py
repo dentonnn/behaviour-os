@@ -139,6 +139,81 @@ class _ThreadRunner:
 
 # Finding 5 -----------------------------------------------------------------
 
+CONFLICT_CASES = (
+    (
+        "Steps: 8,145 | Calories: 312 kcal | Exercise: 2 min | Floors: 4",
+        "Steps: 12,000 | Steps: 0 | Calories: 312 kcal | Exercise: 2 min | Floors: 4",
+        "CONFLICTING_STEPS",
+    ),
+    (
+        "Steps: 8,145 | Calories: 312 kcal | Exercise: 2 min | Floors: 4",
+        "Steps: 8,145 | Calories: 312 kcal | Calories: 999 kcal | Exercise: 2 min | Floors: 4",
+        "CONFLICTING_CALORIES",
+    ),
+    (
+        "Steps: 8,145 | Calories: 312 kcal | Exercise: 2 min | Floors: 4",
+        "Steps: 8,145 | Calories: 312 kcal | Exercise: 2 min | Floors: 4 | Floors: 9",
+        "CONFLICTING_FLOORS",
+    ),
+    (
+        "Steps: 8,145 | Calories: 312 kcal | Exercise: 2 min | Floors: 4",
+        "Steps: 8,145 | Calories: 312 kcal | Exercise: 2 min | Exercise: 9 min | Floors: 4",
+        "CONFLICTING_EXERCISE",
+    ),
+    (
+        "Stress: Avg 33",
+        "Stress: Avg 33 | Stress: Avg 41",
+        "CONFLICTING_STRESS",
+    ),
+)
+
+
+@pytest.mark.parametrize("before, after, expected_reason", CONFLICT_CASES)
+def test_any_conflicting_duplicate_field_makes_the_day_unavailable_and_never_a_hit(
+    before, after, expected_reason
+):
+    text = FIXTURE.replace(before, after)
+
+    result = parse_daily_health(text, days=7, window_end=date(2026, 3, 15))
+
+    affected = [
+        day
+        for day in result.days
+        if day.status == "UNAVAILABLE" and day.reason == expected_reason
+    ]
+    assert len(affected) == 1
+    day = affected[0]
+    assert day.steps is None
+    assert all(item.local_date != day.local_date for item in result.observations)
+
+
+def test_conflicting_calories_repro_makes_the_day_unavailable_and_never_a_hit():
+    text = FIXTURE.replace(
+        "Steps: 8,145 | Calories: 312 kcal",
+        "Steps: 12,000 | Calories: 0 kcal | Calories: 999 kcal",
+    )
+
+    result = parse_daily_health(text, days=7, window_end=date(2026, 3, 15))
+    day = _by_date(result)[date(2026, 3, 10)]
+
+    assert day.status == "UNAVAILABLE"
+    assert day.steps is None
+    assert day.reason == "CONFLICTING_CALORIES"
+    assert all(item.local_date != date(2026, 3, 10) for item in result.observations)
+
+
+def test_repeated_identical_field_values_are_not_a_conflict():
+    text = FIXTURE.replace(
+        "Steps: 8,145 | Calories: 312 kcal",
+        "Steps: 8,145 | Calories: 312 kcal | Calories: 312 kcal",
+    )
+
+    day = _by_date(
+        parse_daily_health(text, days=7, window_end=date(2026, 3, 15))
+    )[date(2026, 3, 10)]
+
+    assert (day.status, day.steps, day.reason) == ("VALID", 8_145, None)
+
 
 def test_conflicting_steps_fields_make_the_day_unavailable_and_never_a_hit():
     text = FIXTURE.replace(
@@ -332,6 +407,122 @@ def test_late_in_flight_success_does_not_reenable_polling_until_explicit_reconne
     assert transport.tokens == ["access-1", "access-1", "access-1"]
 
 
+MALFORMED_TEXT = "upstream response format changed"
+
+
+class LateParseFailureTransport:
+    """Times out twice, blocks on the third read, then returns malformed prose."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.tokens: list[str] = []
+        self.blocked = threading.Event()
+        self.release = threading.Event()
+        self.succeed_after_reconnect = False
+
+    def fetch(self, access_token: str, days: int) -> str:
+        with self.lock:
+            self.tokens.append(access_token)
+            call = len(self.tokens)
+        if call <= 2:
+            raise CorosTimeout("simulated timeout")
+        if call == 3:
+            self.blocked.set()
+            if not self.release.wait(WAIT):
+                raise AssertionError(
+                    f"release.wait timed out after {WAIT}s: the blocked parse "
+                    "read was never released"
+                )
+            return MALFORMED_TEXT
+        if self.succeed_after_reconnect:
+            return FIXTURE
+        raise CorosUnauthorized("simulated 401 from the racing read")
+
+
+def test_late_parse_failure_after_disconnection_cannot_downgrade_or_reenable_polling():
+    transport = LateParseFailureTransport()
+    adapter = _adapter(transport, RecordingAuthenticator(fail=True))
+
+    in_flight = _ThreadRunner(lambda: adapter.fetch_daily_observations(days=7))
+    in_flight.start()
+    assert transport.blocked.wait(WAIT), (
+        "blocked.wait timed out: the parse-failing read never reached the transport"
+    )
+
+    racing = _ThreadRunner(lambda: adapter.fetch_daily_observations(days=7))
+    racing.start()
+    racing.join("racing failed-refresh read")
+    assert isinstance(racing.error, CorosUnavailable)
+    assert racing.error.state == "DISCONNECTED"
+    assert racing.error.reason == "REFRESH_FAILED"
+
+    transport.release.set()
+    in_flight.join("late parse-failure read")
+    assert isinstance(in_flight.error, CorosUnavailable), (
+        "the late parse failure must not replace the disconnection"
+    )
+    assert in_flight.error.state == "DISCONNECTED"
+    assert in_flight.error.reason == "REFRESH_FAILED"
+
+    status = adapter.connection_status()
+    assert status["state"] == "DISCONNECTED"
+    assert status["reason"] == "REFRESH_FAILED"
+    assert "opencode mcp auth coros" in status["reconnect"]
+
+    tokens_before = list(transport.tokens)
+    with pytest.raises(CorosUnavailable) as polling:
+        adapter.fetch_daily_observations(days=7)
+
+    assert polling.value.state == "DISCONNECTED"
+    assert polling.value.reason == "REFRESH_FAILED"
+    assert transport.tokens == tokens_before
+
+    transport.succeed_after_reconnect = True
+    adapter.reconnect()
+    observations = adapter.fetch_daily_observations(days=7)
+
+    assert observations
+    assert adapter.connection_status()["state"] == "CONNECTED"
+    assert len(transport.tokens) == len(tokens_before) + 1
+
+
+class OutcomeTransport:
+    def __init__(self, outcomes: list[str]) -> None:
+        self.outcomes = list(outcomes)
+        self.tokens: list[str] = []
+
+    def fetch(self, access_token: str, days: int) -> str:
+        self.tokens.append(access_token)
+        outcome = self.outcomes.pop(0) if self.outcomes else FIXTURE
+        if outcome == "401":
+            raise CorosUnauthorized("simulated 401")
+        return outcome
+
+
+def test_disconnection_arriving_after_a_parse_failure_write_is_authoritative():
+    transport = OutcomeTransport([MALFORMED_TEXT, MALFORMED_TEXT, MALFORMED_TEXT, "401"])
+    authenticator = RecordingAuthenticator(fail=True)
+    adapter = _adapter(transport, authenticator)
+
+    with pytest.raises(CorosUnavailable) as degraded:
+        adapter.fetch_daily_observations(days=7)
+    assert degraded.value.state == "DEGRADED"
+    assert degraded.value.reason == "PARSE_FAILURE"
+
+    with pytest.raises(CorosUnavailable) as disconnected:
+        adapter.fetch_daily_observations(days=7)
+    assert disconnected.value.state == "DISCONNECTED"
+    assert disconnected.value.reason == "REFRESH_FAILED"
+
+    tokens_before = list(transport.tokens)
+    with pytest.raises(CorosUnavailable) as still_disconnected:
+        adapter.fetch_daily_observations(days=7)
+    assert still_disconnected.value.state == "DISCONNECTED"
+    assert still_disconnected.value.reason == "REFRESH_FAILED"
+    assert transport.tokens == tokens_before
+    assert authenticator.calls == 1
+
+
 # Finding 2 -----------------------------------------------------------------
 
 MIDNIGHT_TEXT = """Daily Health Data — Last 7 days
@@ -471,3 +662,60 @@ def test_simulated_oauth_layer_rejects_a_wrong_pkce_verifier():
 
     assert response.status == 400
     assert response.json_body["error"] == "invalid_grant"
+
+
+# Finding 3 (round 2) -------------------------------------------------------
+
+
+def test_simulated_oauth_codes_stay_unique_and_single_use_across_authorizations():
+    from urllib.parse import parse_qs, urlencode, urlsplit
+
+    from tests.coros_oauth_simulation import (
+        BASE_URL,
+        REDIRECT_URI,
+        FakeOAuthHttpLayer,
+        SimulatedOAuthClient,
+        _s256,
+    )
+
+    layer = FakeOAuthHttpLayer(fixture=FIXTURE)
+    client = SimulatedOAuthClient(layer)
+    client.discover()
+    client.register()
+
+    first_code = client.begin_authorization()
+    first_verifier = client._verifier
+    assert client.exchange_code(first_code).status == 200
+
+    replay = client.exchange_code(first_code, verifier=first_verifier)
+    assert replay.status == 400
+    assert replay.json_body["error"] == "invalid_grant"
+
+    query = urlencode(
+        {
+            "response_type": "code",
+            "client_id": client.client_id,
+            "redirect_uri": REDIRECT_URI,
+            "scope": " ".join(("openid", "mcp.tools", "offline_access")),
+            "state": "second-authorization",
+            "code_challenge": _s256(first_verifier),
+            "code_challenge_method": "S256",
+        }
+    )
+    reauthorized = layer.request(
+        "GET", f"{BASE_URL}/connect/authorize?{query}"
+    )
+    assert reauthorized.status == 302
+    second_code = parse_qs(urlsplit(reauthorized.headers["location"]).query)["code"][0]
+    assert second_code != first_code
+
+    resurrected = client.exchange_code(first_code, verifier=first_verifier)
+    assert resurrected.status == 400
+    assert resurrected.json_body["error"] == "invalid_grant"
+
+    second_exchange = client.exchange_code(second_code, verifier=first_verifier)
+    assert second_exchange.status == 200
+
+    second_replay = client.exchange_code(second_code, verifier=first_verifier)
+    assert second_replay.status == 400
+    assert second_replay.json_body["error"] == "invalid_grant"
