@@ -6,6 +6,50 @@ from pathlib import Path
 from typing import Iterator
 
 from behaviour_os.errors import OperationalBlocker
+from behaviour_os.timeutil import parse_timestamp, utc_iso
+
+# Legacy rows may have been written with variable precision or local offsets.
+# Normalizing the TEXT form on open keeps every SQL range/order comparison an
+# instant comparison, so a pre-fix database cannot produce order-dependent
+# outcomes.
+_TIMESTAMP_COLUMNS = {
+    "config_versions": ("id", ("created_at",)),
+    "commitments": ("id", ("opened_at",)),
+    "observations": ("id", ("received_at", "source_timestamp")),
+    "evaluations": ("local_date", ("cutoff_at", "evaluated_at")),
+    "request_log": ("request_id", ("created_at",)),
+    "rounds": ("round_nonce", ("funded_at",)),
+    "chain_actions": ("operation_key", ("updated_at",)),
+    "claims": ("claim_id", ("created_at", "updated_at")),
+    "reward_rules": ("version", ("created_at",)),
+    "reward_events": ("event_id", ("created_at", "updated_at")),
+    "scheduled_jobs": ("job_key", ("due_at", "updated_at")),
+}
+
+
+def _normalize_legacy_timestamps(conn) -> None:
+    for table, (key, columns) in _TIMESTAMP_COLUMNS.items():
+        selected = ", ".join((key, *columns))
+        rows = conn.execute(f"SELECT {selected} FROM {table}").fetchall()
+        for row in rows:
+            updates = {}
+            for column in columns:
+                value = row[column]
+                if value is None:
+                    continue
+                try:
+                    canonical = utc_iso(parse_timestamp(str(value)))
+                except (TypeError, ValueError):
+                    continue
+                if canonical != value:
+                    updates[column] = canonical
+            if not updates:
+                continue
+            assignments = ", ".join(f"{column} = ?" for column in updates)
+            conn.execute(
+                f"UPDATE {table} SET {assignments} WHERE {key} = ?",
+                (*updates.values(), row[key]),
+            )
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS config_versions (
@@ -188,6 +232,7 @@ class SQLiteRepository:
             }
             if "kind" not in claim_columns:
                 conn.execute("ALTER TABLE claims ADD COLUMN kind TEXT")
+            _normalize_legacy_timestamps(conn)
             conn.commit()
         except sqlite3.Error as exc:
             raise OperationalBlocker(

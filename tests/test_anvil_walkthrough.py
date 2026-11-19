@@ -42,6 +42,7 @@ def engine_and_port(chain_env, tmp_path):
         deployer_key=deployer_key,
         abi=abi,
         bytecode=bytecode,
+        confirmations=1,
     )
     clock = MutableClock(at(2030, 1, 1, 10, 0))
     engine = make_engine(tmp_path, clock, chain=port, coros=FakeCorosPort())

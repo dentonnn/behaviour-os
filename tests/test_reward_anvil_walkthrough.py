@@ -45,6 +45,7 @@ def engine_and_port(chain_env, tmp_path):
         abi=abi,
         bytecode=bytecode,
         state_path=tmp_path / "chain-state.json",
+        confirmations=1,
     )
     clock = MutableClock(at(2030, 1, DAY, 10, 0))
     engine = make_engine(tmp_path, clock, chain=port, coros=FakeCorosPort())

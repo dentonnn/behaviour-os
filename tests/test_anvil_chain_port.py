@@ -37,6 +37,7 @@ def port(chain_env) -> AnvilChainPort:
         deployer_key=deployer_key,
         abi=abi,
         bytecode=bytecode,
+        confirmations=1,
     )
 
 
@@ -145,8 +146,9 @@ def test_unknown_round_and_repeated_settlement_fail_without_value_movement(port)
     assert first["state"] == "CONFIRMED"
 
     repeated = port.settle("settle:1-again", 1, "MISS")
-    assert repeated["state"] == "FAILED"
-    assert repeated["reason"] == "ALREADY_SETTLED"
+    assert repeated["state"] == "CONFIRMED"
+    assert repeated["reason"] == "RECONCILED_EXISTING"
+    assert repeated["tx_hash"] == first["tx_hash"]
     assert port.pot_wei() == "100"
 
 
