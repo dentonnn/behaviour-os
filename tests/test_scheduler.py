@@ -36,10 +36,15 @@ def test_tick_schedules_and_runs_quarter_hour_ingestion_once(tmp_path):
     second = scheduler.tick()
 
     assert coros.fetches == 1
-    ingest = [job for job in _jobs(engine) if job["kind"] == "INGEST"]
+    jobs = _jobs(engine)
+    ingest = [job for job in jobs if job["kind"] == "INGEST"]
     assert len(ingest) == 1
-    assert ingest[0]["due_at"].endswith("Z")
+    assert ingest[0]["due_at"] == "2026-11-18T02:00:00.000000Z"
     assert ingest[0]["state"] == "DONE"
+    by_kind = {job["kind"]: job for job in jobs if job["kind"] != "INGEST"}
+    assert by_kind["REMINDER"]["due_at"] == "2026-11-18T12:00:00.000000Z"
+    assert by_kind["FINAL_POLL"]["due_at"] == "2026-11-18T15:45:00.000000Z"
+    assert by_kind["EVALUATE"]["due_at"] == "2026-11-18T16:00:00.000000Z"
     ran_second = [item for item in second["ran"] if item["kind"] == "INGEST"]
     assert ran_second == []
     assert first["ok"] is True and second["ok"] is True
