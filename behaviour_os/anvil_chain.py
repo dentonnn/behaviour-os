@@ -59,6 +59,11 @@ _VIEW_SIGNATURES = {
 _ROUND_TYPE = "(uint256,uint256,uint256,address,uint8,bool,bool)"
 _OUTCOME_CODES = {"HIT": 1, "MISS": 2, "VOID": 3}
 _IN_FLIGHT_STATES = ("PENDING", "UNCERTAIN", "SUBMITTED")
+_LOGICAL_ID_FIELDS = {
+    "SETTLE": "round_nonce",
+    "CLAIM": "claim_id",
+    "REWARD": "reward_id",
+}
 
 VAULT_ABI: list[dict[str, Any]] = [
     {
@@ -242,6 +247,7 @@ class AnvilChainPort:
         self._claimer = to_checksum_address(Account.from_key(self._claimer_key).address)
         self._payee = to_checksum_address(payee) if payee else self._depositor
         self._send_lock = threading.Lock()
+        self._state_lock = threading.Lock()
         self._actions: dict[str, dict[str, Any]] = {}
         self._claims: dict[str, int] = {}
         self.state_path = Path(state_path) if state_path is not None else None
@@ -787,9 +793,39 @@ class AnvilChainPort:
         return result
 
     def _remember(self, result: dict[str, Any]) -> dict[str, Any]:
-        self._actions[result["operation_key"]] = dict(result)
-        self._persist()
-        return dict(result)
+        """Store an action unless it would rewrite an already-confirmed result.
+
+        CONFIRMED is write-once. Every writer of action state funnels through
+        here, so a late finalization, a stale receipt timeout, a reconciliation
+        or a recovery sweep touching a confirmed action returns the stored
+        confirmation verbatim instead of resampling or downgrading it. In-flight
+        actions still finalize normally; only confirmed results are frozen.
+        """
+        with self._state_lock:
+            existing = self._stored_confirmation(result)
+            if existing is not None:
+                return dict(existing)
+            self._actions[result["operation_key"]] = dict(result)
+            self._persist()
+            return dict(result)
+
+    def _stored_confirmation(
+        self, result: dict[str, Any]
+    ) -> dict[str, Any] | None:
+        existing = self._actions.get(result.get("operation_key"))
+        if existing is not None and existing.get("state") == "CONFIRMED":
+            return existing
+        kind = result.get("kind")
+        field = _LOGICAL_ID_FIELDS.get(kind)
+        if field is None:
+            return None
+        value = str(result.get(field))
+        for action in self._actions.values():
+            if action.get("kind") != kind or action.get("state") != "CONFIRMED":
+                continue
+            if str(action.get(field)) == value:
+                return action
+        return None
 
     def _persist(self) -> None:
         if self.state_path is None:
