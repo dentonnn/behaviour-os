@@ -32,6 +32,31 @@ class BarrierChain(FakeChainPort):
         return super().settle(operation_key, round_nonce, outcome, at=at)
 
 
+class DelayedFailureClaimChain(FakeChainPort):
+    """Record a failed first claim, then pause before returning it to the worker."""
+
+    def __init__(self, *args, timeout: float = 5.0, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.timeout = timeout
+        self.claim_calls = 0
+        self._count_lock = threading.Lock()
+        self.failure_ready = threading.Event()
+        self.release_failure = threading.Event()
+
+    def claim(self, operation_key, claim_id, payee, at=None):
+        with self._count_lock:
+            self.claim_calls += 1
+            call = self.claim_calls
+        if call == 1:
+            self.set_mode(claim="failed")
+            result = super().claim(operation_key, claim_id, payee, at=at)
+            self.failure_ready.set()
+            self.release_failure.wait(self.timeout)
+            return result
+        self.set_mode(claim="confirmed")
+        return super().claim(operation_key, claim_id, payee, at=at)
+
+
 class ScriptedClock:
     def __init__(self, instants) -> None:
         self.instants = list(instants)
@@ -64,6 +89,64 @@ def _close_day(engine, clock, chain, day: str, steps: int) -> None:
     year, month, dom = (int(part) for part in day.split("-"))
     clock.set(at(year, month, dom + 1, 0, 1))
     engine.status(day)
+
+
+def test_delayed_automatic_failure_cannot_overwrite_a_confirmed_manual_claim(tmp_path):
+    clock = MutableClock(at(2026, 11, 18, 10, 0))
+    chain = DelayedFailureClaimChain(wallet=WALLET)
+    engine = make_engine(tmp_path, clock, chain=chain)
+    engine.set_target(target=100, base_stake_wei=10, request_id="setup")
+    _close_day(engine, clock, chain, "2026-11-18", 100)
+    settled = engine.settle(local_date="2026-11-18", request_id="settle")
+    claim_id = settled["claims"][0]["claim_id"]
+    operation_key = f"claim:{claim_id}"
+
+    errors: list[tuple[str, BaseException]] = []
+    manual: dict = {}
+    manual_done = threading.Event()
+
+    def run_auto() -> None:
+        try:
+            engine.process_pending_effects()
+        except BaseException as exc:  # noqa: BLE001 - surfaced in the assertion
+            errors.append(("auto", exc))
+
+    def run_manual() -> None:
+        try:
+            manual["response"] = engine.claim(request_id="manual-claim")
+        except BaseException as exc:  # noqa: BLE001 - surfaced in the assertion
+            errors.append(("manual", exc))
+        finally:
+            manual_done.set()
+
+    auto_thread = threading.Thread(target=run_auto)
+    auto_thread.start()
+    assert chain.failure_ready.wait(5), "automatic claim never reached its port failure"
+    lock = engine._lock_for(operation_key)
+    manual_thread = threading.Thread(target=run_manual)
+    manual_thread.start()
+    if not lock.locked():
+        assert manual_done.wait(5), "manual claim never completed"
+    chain.release_failure.set()
+    auto_thread.join(10)
+    manual_thread.join(10)
+
+    with engine.repo.transaction() as conn:
+        action = conn.execute(
+            "SELECT state, attempts FROM chain_actions WHERE operation_key = ?",
+            (operation_key,),
+        ).fetchone()
+        claim = conn.execute(
+            "SELECT state, tx_hash FROM claims WHERE claim_id = ?", (claim_id,)
+        ).fetchone()
+
+    assert errors == []
+    assert chain.claim_calls == 2
+    assert action["state"] == "CONFIRMED"
+    assert claim["state"] == "CONFIRMED"
+    assert claim["tx_hash"] == f"0xclaim{settled['settlement']['round_nonce']}"
+    assert manual["response"]["ok"] is True
+    assert manual["response"]["claims"][0]["state"] == "CONFIRMED"
 
 
 def _run_concurrently(call):
