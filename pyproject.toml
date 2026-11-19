@@ -8,6 +8,7 @@ version = "0.1.0"
 description = "Behaviour OS deterministic daily-loop engine and local MCP service"
 requires-python = ">=3.11"
 dependencies = [
+    "eth-account==0.14.0",
     "mcp==2.3.0",
     "pydantic>=2,<3",
 ]

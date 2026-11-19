@@ -13,3 +13,9 @@ codex-final-message.md
 *.egg-info/
 codex-*.md
 .pytest_cache/
+codex-final-*.md
+
+# Foundry build artifacts
+out/
+cache/
+broadcast/
