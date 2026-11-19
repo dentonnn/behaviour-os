@@ -167,7 +167,9 @@ def parse_daily_health(text: str, *, days: int, window_end: date) -> ParseResult
         steps, reason = _steps_from_block(block)
         conflict_reason = _conflicting_field(block)
         if conflict_reason is not None:
-            steps, reason = None, conflict_reason
+            reason = conflict_reason
+            if conflict_reason == "CONFLICTING_STEPS":
+                steps = None
         in_window.setdefault(parsed_date, []).append(
             ParsedDay(
                 local_date=parsed_date,

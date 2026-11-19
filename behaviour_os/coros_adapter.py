@@ -131,9 +131,25 @@ class CorosAdapter:
         }
 
     def reconnect(self) -> None:
-        with self._state_lock:
-            self._state = "CONNECTED"
-            self._reason = None
+        """Establish working credentials before reporting CONNECTED again."""
+        with self._refresh_lock:
+            with self._state_lock:
+                disconnect_generation = self._disconnect_generation
+                self._state = "REFRESHING"
+                self._reason = None
+                current = self.credentials.load()
+            try:
+                rotated = self.authenticator.refresh(current)
+            except Exception:
+                self._set_disconnected("REFRESH_FAILED")
+                return
+            self.credentials.save(rotated)
+            with self._state_lock:
+                if self._disconnect_generation != disconnect_generation:
+                    return
+                self._refresh_generation += 1
+                self._state = "CONNECTED"
+                self._reason = None
 
     def _unavailable(self) -> CorosUnavailable:
         with self._state_lock:
