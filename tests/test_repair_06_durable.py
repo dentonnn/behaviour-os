@@ -98,6 +98,7 @@ def test_crash_before_broadcast_leaves_durable_evidence_and_recovers(chain_env, 
     recovered = restarted.action_status(operation_key)
 
     assert recovered["state"] == "CONFIRMED"
+    assert recovered["tx_hash"].lower() == saved["tx_hash"].lower()
     assert recovered["nonce"] == saved["nonce"]
     assert claimable(restarted) == 0
     assert _nonce(url, CLAIMER) == before + 1
