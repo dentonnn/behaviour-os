@@ -1743,6 +1743,20 @@ class Engine:
 
     def _claim_view(self, conn, row) -> dict[str, Any]:
         reason, recovery_state = self._claim_reason_and_state(conn, row)
+        action = None
+        if row["operation_key"]:
+            action = conn.execute(
+                "SELECT * FROM chain_actions WHERE operation_key = ?",
+                (row["operation_key"],),
+            ).fetchone()
+        raw: dict[str, Any] = {}
+        if action is not None and action["receipt_json"]:
+            try:
+                loaded = json.loads(action["receipt_json"])
+            except (TypeError, ValueError):
+                loaded = {}
+            if isinstance(loaded, dict):
+                raw = loaded
         return {
             "claim_id": row["claim_id"],
             "amount_wei": row["amount_wei"],
@@ -1752,6 +1766,14 @@ class Engine:
             "reason": reason,
             "tx_hash": row["tx_hash"],
             "operation_key": row["operation_key"],
+            "attempts": action["attempts"] if action is not None else 0,
+            "nonce": raw.get("nonce"),
+            "chain_id": raw.get("chain_id"),
+            "block_number": raw.get("block_number"),
+            "block_hash": raw.get("block_hash"),
+            "confirmations": raw.get("confirmations"),
+            "superseded_tx_hashes": raw.get("superseded_tx_hashes", []),
+            "receipt": raw.get("receipt"),
             "kind": row["kind"]
             or (
                 "REWARD"
@@ -1772,7 +1794,7 @@ class Engine:
             now = self._now()
             rows = conn.execute(
                 "SELECT * FROM claims WHERE state IN"
-                " ('OUTSTANDING', 'SUBMITTED', 'FAILED', 'UNCERTAIN')"
+                " ('OUTSTANDING', 'PENDING', 'SUBMITTED', 'FAILED', 'UNCERTAIN')"
                 " ORDER BY created_at, claim_id"
             ).fetchall()
             if not rows:
