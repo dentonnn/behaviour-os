@@ -94,10 +94,12 @@ class CorosAdapter:
         authenticator: CorosAuthenticator,
         clock,
         *,
+        endpoint: str = OBSERVED_ENDPOINT,
         sleep=None,
         max_read_attempts: int = READ_ATTEMPTS,
     ) -> None:
         self.transport = transport
+        self.endpoint = endpoint
         self.credentials = credentials
         self.authenticator = authenticator
         self.clock = clock
@@ -120,6 +122,8 @@ class CorosAdapter:
         return {
             "state": state,
             "reason": reason,
+            "endpoint": self.endpoint,
+            "region_routing": REGION_ROUTING,
             "last_fetch_at": utc_iso(last) if last is not None else None,
             "last_successful_fetch_at": utc_iso(last) if last is not None else None,
             "reconnect": RECONNECT_INSTRUCTION if state == "DISCONNECTED" else None,

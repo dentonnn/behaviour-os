@@ -423,6 +423,9 @@ def test_observed_region_and_format_pins_are_explicit():
     assert coros_adapter.OBSERVED_ENDPOINT == "https://mcpcn.coros.com/mcp"
     assert coros_adapter.OBSERVED_REGION_HOST == "mcpcn.coros.com"
     assert coros_adapter.REGION_ROUTING == "operator-confirmed-regional-endpoint"
+    status = _adapter(RecordingTransport()).connection_status()
+    assert status["endpoint"] == "https://mcpcn.coros.com/mcp"
+    assert status["region_routing"] == "operator-confirmed-regional-endpoint"
     assert coros_parser.OBSERVED_TIMEZONE == "service-local-date"
     assert coros_parser.OBSERVED_STEPS_UNIT == "steps"
 
