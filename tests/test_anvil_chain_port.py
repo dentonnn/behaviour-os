@@ -321,6 +321,40 @@ def test_settlement_verifies_vault_identity_before_sending(chain_env):
     assert result["reason"] == "VAULT_IDENTITY_MISMATCH"
 
 
+def test_reward_allocation_is_bounded_replay_safe_and_claimable(port, chain_env):
+    url, _, _ = chain_env
+    payee = port.identity()["payee"]
+    _await_receipt(url, port.send_deposit(1, 5))
+    settled = port.settle("settle:1", 1, "MISS")
+    assert settled["state"] == "CONFIRMED"
+    assert port.pot_wei() == "5"
+
+    first = port.allocate_reward("reward:first", 1, 2)
+    assert first["state"] == "CONFIRMED"
+    assert first["claim_id"] == "claim:reward:1:2"
+    assert first["claim_amount_wei"] == "2"
+    assert first["pot_wei"] == "3"
+    assert port.accounting()["outstanding_claims_wei"] == "2"
+
+    replay = port.allocate_reward("reward:first", 1, 2)
+    assert replay == first
+    assert port.pot_wei() == "3"
+
+    overdraw = port.allocate_reward("reward:second", 2, 4)
+    assert overdraw["state"] == "FAILED"
+    assert overdraw["reason"] == "REWARD_EXCEEDS_POT"
+    assert port.pot_wei() == "3"
+    assert port.accounting()["outstanding_claims_wei"] == "2"
+
+    before = _balance(url, payee)
+    claimed = port.claim("claim:reward", first["claim_id"], payee)
+    assert claimed["state"] == "CONFIRMED"
+    assert claimed["amount_wei"] == "2"
+    assert _balance(url, payee) - before == 2
+    assert port.accounting()["outstanding_claims_wei"] == "0"
+    assert port.accounting()["unallocated_pot_wei"] == "3"
+
+
 def test_unsolicited_funds_are_surplus_not_entitlement(port):
     port.send_value(1_500)
 

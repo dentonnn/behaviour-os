@@ -4,7 +4,7 @@ from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from behaviour_os.engine import Engine
+from behaviour_os.engine import ACCEPTED_REWARD_RULE, Engine
 from behaviour_os.ports import FakeChainPort
 
 HKT = ZoneInfo("Asia/Hong_Kong")
@@ -51,6 +51,7 @@ def make_engine(
     coros: FakeCorosPort | None = None,
     chain=None,
     notifier=None,
+    reward_rule=ACCEPTED_REWARD_RULE,
 ) -> Engine:
     return Engine(
         db_path=tmp_path / "behaviour.sqlite3",
@@ -58,4 +59,5 @@ def make_engine(
         coros=coros or FakeCorosPort(),
         chain=chain or FakeChainPort(),
         notifier=notifier or FakeNotifierPort(),
+        reward_rule=reward_rule,
     )
