@@ -23,6 +23,9 @@ from behaviour_os.models import ObservationInput
 from behaviour_os.timeutil import iso_date, local_date_of, utc_iso
 
 READ_ATTEMPTS = 3
+OBSERVED_ENDPOINT = "https://mcpcn.coros.com/mcp"
+OBSERVED_REGION_HOST = "mcpcn.coros.com"
+REGION_ROUTING = "operator-confirmed-regional-endpoint"
 RECONNECT_INSTRUCTION = (
     "Reconnect: run `opencode mcp auth coros`, complete the browser login, "
     "then retry the read."

@@ -393,6 +393,40 @@ def _run_concurrent_refresh(adapter_factory):
     return transport, authenticator, store, first.result, second.result
 
 
+def test_connection_status_exposes_refreshing_during_a_delayed_refresh():
+    from behaviour_os.coros_adapter import CredentialStore
+
+    transport = RotatingTransport()
+    authenticator = DelayedAuthenticator()
+    adapter = _adapter(transport, authenticator)
+    adapter.credentials = CredentialStore("access-1", "refresh-1")
+
+    runner = _ThreadRunner(lambda: adapter.fetch_daily_observations(days=7))
+    runner.start()
+    assert authenticator.refresh_entered.wait(WAIT), (
+        "refresh_entered.wait timed out: the delayed refresh path never started"
+    )
+    during = adapter.connection_status()
+    assert during["state"] == "REFRESHING"
+    assert during["reason"] is None
+    assert during["last_successful_fetch_at"] is None
+
+    authenticator.release_refresh.set()
+    runner.join("refreshing-state read")
+    assert adapter.connection_status()["state"] == "CONNECTED"
+    assert adapter.connection_status()["last_successful_fetch_at"] is not None
+
+
+def test_observed_region_and_format_pins_are_explicit():
+    from behaviour_os import coros_adapter, coros_parser
+
+    assert coros_adapter.OBSERVED_ENDPOINT == "https://mcpcn.coros.com/mcp"
+    assert coros_adapter.OBSERVED_REGION_HOST == "mcpcn.coros.com"
+    assert coros_adapter.REGION_ROUTING == "operator-confirmed-regional-endpoint"
+    assert coros_parser.OBSERVED_TIMEZONE == "service-local-date"
+    assert coros_parser.OBSERVED_STEPS_UNIT == "steps"
+
+
 def test_concurrent_reads_share_one_refresh_and_all_retries_succeed():
     def factory(transport, store, authenticator):
         adapter = _adapter(transport, authenticator)
