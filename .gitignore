@@ -10,6 +10,7 @@ dist/
 *.log
 .secrets/
 codex-final-message.md
+codex-final-*.md
 
 # Foundry build artifacts
 out/
