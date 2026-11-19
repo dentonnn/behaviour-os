@@ -305,6 +305,23 @@ contract BehaviourVaultTest is Test {
         assertEq(vault.unallocatedPot(), 6 ether, "replay moved nothing");
     }
 
+    function testRewardAllocationEmitsTraceAndLeavesOddWeiInThePot() public {
+        _deposit(1, 5);
+        _settle(1, BehaviourVault.Outcome.MISS);
+
+        vm.expectEmit(true, true, true, true, address(vault));
+        emit BehaviourVault.RewardAllocated(9, 2, 3, payee, block.chainid);
+        vm.prank(settler);
+        vault.allocateReward(9, 2);
+
+        assertEq(vault.unallocatedPot(), 3);
+        assertEq(vault.claimable(payee), 2);
+        assertEq(vault.totalOutstandingClaims(), 2);
+        assertTrue(vault.rewardAllocated(9));
+        assertEq(address(vault).balance, 5);
+        assertEq(vault.surplus(), 0);
+    }
+
     function testRewardNeverSpendsOpenPrincipalOrExistingClaims() public {
         _deposit(1, 10 ether);
         _settle(1, BehaviourVault.Outcome.MISS);
