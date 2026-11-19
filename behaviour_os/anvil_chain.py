@@ -339,7 +339,7 @@ class AnvilChainPort:
             if guarded is not None:
                 return guarded
             guarded = self._logical_replay_guard(
-                "SETTLE", "round_nonce", round_nonce, operation_key, include_final=False
+                "SETTLE", "round_nonce", round_nonce, operation_key
             )
             if guarded is not None:
                 return guarded
@@ -401,7 +401,7 @@ class AnvilChainPort:
             if guarded is not None:
                 return guarded
             guarded = self._logical_replay_guard(
-                "CLAIM", "claim_id", claim_id, operation_key, include_final=False
+                "CLAIM", "claim_id", claim_id, operation_key
             )
             if guarded is not None:
                 return guarded
@@ -466,7 +466,7 @@ class AnvilChainPort:
             if guarded is not None:
                 return guarded
             guarded = self._logical_replay_guard(
-                "REWARD", "reward_id", reward_id, operation_key, include_final=True
+                "REWARD", "reward_id", reward_id, operation_key
             )
             if guarded is not None:
                 return guarded
@@ -693,19 +693,28 @@ class AnvilChainPort:
         field: str,
         value: Any,
         operation_key: str,
-        *,
-        include_final: bool,
     ) -> dict[str, Any] | None:
-        """Return the first action for a logical ID, whatever key carried it."""
+        """Return the recorded action a logical-ID replay must honour.
+
+        One state table applies to every action surface:
+
+        - an in-flight record (PENDING/SUBMITTED/UNCERTAIN) is reconciled and
+          returned with its existing hash, never re-broadcast;
+        - a terminal FAILED record allows an honest retry;
+        - every other recorded state (CONFIRMED, MISMATCH, operator-review
+          stops) is returned verbatim, so the first final result is never lost.
+        """
         for key, action in self._actions.items():
             if key == operation_key or action.get("kind") != kind:
                 continue
             if str(action.get(field)) != str(value):
                 continue
-            if action.get("state") in _IN_FLIGHT_STATES:
+            state = action.get("state")
+            if state == "FAILED":
+                continue
+            if state in _IN_FLIGHT_STATES:
                 return self._reconcile_in_flight(action)
-            if include_final:
-                return dict(action)
+            return dict(action)
         return None
 
     def _reconcile_in_flight(self, action: dict[str, Any]) -> dict[str, Any]:
