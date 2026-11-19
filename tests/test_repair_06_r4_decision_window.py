@@ -164,6 +164,9 @@ def test_non_sharing_decision_reference_still_double_withdraws(chain_env):
             stale = int(stored) if stored is not None else None
             return None, stale, stale
 
+        def _reconcile_send_failure(self, action, exc):
+            return self._remember(self._send_failure(action, exc))
+
         def _send_failure(self, result, exc):
             updated = super()._send_failure(result, exc)
             if updated.get("reason") == "NONCE_CONSUMED":

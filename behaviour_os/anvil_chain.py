@@ -796,6 +796,24 @@ class AnvilChainPort:
             failed.update(self._submission_fields(submission))
         return self._send_failure(failed, exc)
 
+    def _reconcile_send_failure(
+        self, action: dict[str, Any], exc: Exception
+    ) -> dict[str, Any]:
+        """A NONCE_CONSUMED send is reconciled with the original, never FAILED."""
+        if self._classify_send_error(exc) == "NONCE_CONSUMED":
+            try:
+                _found, receipt = self._receipt_for_action(action)
+                if receipt is not None:
+                    return self._remember(
+                        self._finalize_with_identity(action, receipt)
+                    )
+                reconciled = self._reconcile_without_receipt(action)
+                if reconciled is not None:
+                    return self._remember(reconciled)
+            except AnvilRpcError:
+                pass
+        return self._remember(self._send_failure(action, exc))
+
     @staticmethod
     def _classify_send_error(exc: Exception) -> str:
         text = str(exc).lower()
@@ -1439,7 +1457,7 @@ class AnvilChainPort:
                 if submission is not None
                 else dict(action)
             )
-            return self._remember(self._send_failure(failed, exc))
+            return self._reconcile_send_failure(failed, exc)
         updated = self._replacement_record(action, submission, "PENDING")
         self._remember(updated)
         return updated
@@ -1736,7 +1754,7 @@ class AnvilChainPort:
                     try:
                         pending = self._rebroadcast_identical(current)
                     except AnvilRpcError as exc:
-                        return self._remember(self._send_failure(current, exc))
+                        return self._reconcile_send_failure(current, exc)
                     return self._remember(self._await_and_finalize(pending))
                 submitted_at = float(current.get("submitted_at") or 0)
                 if (
