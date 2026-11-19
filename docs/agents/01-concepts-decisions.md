@@ -229,6 +229,34 @@ delivered for Denton's review (`02-concept-revision-v1.md`).
   dispatch in parallel to the Linux host; 04 requires the SEAL design gate
   (live retrieval, cited) before build.
 
+  - **D28 — ticket 03 integrated (Gate B receipt).** Denton's word: "merge,
+  push" (chat, 2026-11-19). main @ dda06d2 merges
+  `ticket/03-coros-observed-adapter` (9415009). Review cycle r1–r5, fresh
+  reviewer each round: r1 six reproduced blockers (incl. CONNECTED overwrite
+  of DISCONNECTED; post-midnight receipt admitted to settlement) →
+  repaired; r2 three (diagnosis: literal-repro fixes instead of
+  class-general — task revised) → repaired; r3 two (reconnect auth
+  boundary; clean-Steps preservation) → repaired; r4 one (reconnect
+  bypassing `_write_state`) → repaired; r5 PASS/PASS with RED verified at
+  base, sole-source authority confirmed, tests append-only. Suite 149
+  tests exit 0 verified by builder, coordinator and fresh reviewers. O1
+  watch-sync freshness and O2 unattended host OAuth remain BLOCKED — live
+  ingestion stays operator-gated by design.
+
+  - **D29 — ticket 04 integrated (Gate B receipt).** Same word. main @
+  48ffd5b merges `ticket/04-local-multiround-vault` (f983a8d) after
+  resolving a `.gitignore` union conflict (Foundry artifacts + ignore
+  families; no code conflict). Review r1 two blockers (logical claim replay
+  consuming a second round's credit; deposit test racing mining) →
+  repaired; r2 one (in-flight/unmined replay double-send) → repaired with
+  the class-general `_replay_guard`; r3 PASS/PASS incl. FAILED-retry
+  honesty verified against real status-0 receipts and the dropped-tx state
+  judged visible/typed/non-blocking with reasoning. SEAL design gate
+  applied live (invariant fuzzing 4096 calls, Slither clean, OpenZeppelin
+  library-first). Dropped-tx bounded recovery homed to tickets 06/07.
+  Merged-main verification after the resolved conflict, coordinator-run:
+  forge 25 tests (4 invariants) + pytest 166, both exit 0.
+
 ## Concept reconciliation (dated 2026-11-18; the concept revision must honour this)
 
 The 2025 notes are advisory/paste-through text with unsourced figures. Never carry as

@@ -87,13 +87,18 @@ The MVP acceptance will at minimum observe:
   (non-daemon test workers, exit-hang under hypothetical deadlock)
   classified non-blocking by coordinator, home: next test-infrastructure
   touch.
-- Queue unlocked (D27, Denton 2026-11-19): BOS-01/BOS-02 → Done; BOS-03 /
-  BOS-04 → "Ready for Agent" and dispatched in parallel to the Linux host
-  (packet-driven coordinator dispatch; R2 tickets never get unattended queue
-  pickup). Ticket 03 uses the new synthetic format-faithful fixture
-  (tests/fixtures/coros/); real fixture stays in the orchestration workspace.
-  Ticket 04 dispatched under the SEAL design gate (live retrieval, cited in
-  its packet).
+- Tickets 03 and 04 merged to main (D28/D29, Denton's "merge, push"
+  2026-11-19): COROS adapter @ dda06d2 (149 tests, five review rounds) and
+  the local multiround vault @ 48ffd5b (forge 25 incl. 4 invariants +
+  pytest 166 on merged main, three review rounds, SEAL design gate applied
+  live). O1 (watch-sync freshness probe) and O2 (unattended host OAuth)
+  remain BLOCKED — live ingestion stays operator-gated. Dropped-tx bounded
+  recovery homed to tickets 06/07.
+- Frontier: tickets 05 (seven-day reward, R2) and 06 (transaction recovery,
+  R2 — already owns legacy-timestamp normalization, retry backoff and the
+  dropped-tx recovery item). Route: packet-driven Linux dispatch, solo
+  opencode-go streams, fresh independent reviews with the standing probes
+  (idempotency, determinism, time boundaries).
 - Denton's queue, parked pending his word: (a) AutoX mirror-issue cleanup
   authorization (ten Linear-created mirror issues in shared ABIG repo
   autoxrwa/autox-landing-page); (b) Linear integration scope check in the
