@@ -14,6 +14,7 @@ class ObservationInput:
     source_timestamp: datetime | None = None
     fixture_version: str | None = None
     external_id: str | None = None
+    freshness: str | None = None
 
 
 VALID_SOURCES = ("COROS", "MANUAL")
