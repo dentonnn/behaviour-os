@@ -1192,47 +1192,48 @@ class Engine:
         results = []
         for row in round_nonces:
             operation_key = f"claim:{row['claim_id']}"
-            with self.repo.transaction() as conn:
-                action = conn.execute(
-                    "SELECT * FROM chain_actions WHERE operation_key = ?",
-                    (operation_key,),
-                ).fetchone()
-                if action is None:
-                    intent = {
-                        "kind": "CLAIM",
-                        "claim_id": row["claim_id"],
-                        "payee": row["payee"],
-                        "amount_wei": row["amount_wei"],
-                    }
-                    conn.execute(
-                        "INSERT INTO chain_actions"
-                        " (operation_key, local_date, round_nonce, kind, intent_json,"
-                        "  state, attempts, updated_at)"
-                        " VALUES (?, ?, ?, 'CLAIM', ?, 'QUEUED', 0, ?)",
-                        (
-                            operation_key,
-                            row["local_date"],
-                            row["round_nonce"],
-                            json.dumps(intent, sort_keys=True),
-                            utc_iso(now),
-                        ),
-                    )
+            with self._lock_for(operation_key):
+                with self.repo.transaction() as conn:
                     action = conn.execute(
                         "SELECT * FROM chain_actions WHERE operation_key = ?",
                         (operation_key,),
                     ).fetchone()
-            if action["state"] == "CONFIRMED":
-                continue
-            result = self.chain.claim(
-                operation_key, row["claim_id"], row["payee"], at=now
-            )
-            with self.repo.transaction() as conn:
-                action = conn.execute(
-                    "SELECT * FROM chain_actions WHERE operation_key = ?",
-                    (operation_key,),
-                ).fetchone()
-                self._apply_action_result(conn, action, result, now)
-                results.append(result)
+                    if action is None:
+                        intent = {
+                            "kind": "CLAIM",
+                            "claim_id": row["claim_id"],
+                            "payee": row["payee"],
+                            "amount_wei": row["amount_wei"],
+                        }
+                        conn.execute(
+                            "INSERT INTO chain_actions"
+                            " (operation_key, local_date, round_nonce, kind, intent_json,"
+                            "  state, attempts, updated_at)"
+                            " VALUES (?, ?, ?, 'CLAIM', ?, 'QUEUED', 0, ?)",
+                            (
+                                operation_key,
+                                row["local_date"],
+                                row["round_nonce"],
+                                json.dumps(intent, sort_keys=True),
+                                utc_iso(now),
+                            ),
+                        )
+                    action = conn.execute(
+                        "SELECT * FROM chain_actions WHERE operation_key = ?",
+                        (operation_key,),
+                    ).fetchone()
+                if action is None or action["state"] == "CONFIRMED":
+                    continue
+                result = self.chain.claim(
+                    operation_key, row["claim_id"], row["payee"], at=now
+                )
+                with self.repo.transaction() as conn:
+                    action = conn.execute(
+                        "SELECT * FROM chain_actions WHERE operation_key = ?",
+                        (operation_key,),
+                    ).fetchone()
+                    self._apply_action_result(conn, action, result, now)
+                    results.append(result)
 
         with self.repo.transaction() as conn:
             claims = conn.execute(
