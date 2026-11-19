@@ -130,6 +130,10 @@ def _delayed_finalization(port, first_key, first_call, replay_call, mutate):
             "receipt_waiting.wait timed out after "
             f"{WAIT}s: the original caller never reached its receipt wait"
         )
+        # The original caller has broadcast and parked before reading its
+        # receipt; make the receipt observable so the replay reconciliation is
+        # deterministic, then resume the original waiter later.
+        _await_receipt(port.rpc_url, port._actions[first_key]["tx_hash"])
         replay = replay_call()
         mutate()
     finally:
