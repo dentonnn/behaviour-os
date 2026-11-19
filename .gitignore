@@ -11,3 +11,4 @@ dist/
 .secrets/
 codex-final-message.md
 *.egg-info/
+codex-final-*.md
