@@ -334,45 +334,49 @@ class AnvilChainPort:
             "round_nonce": round_nonce,
             "outcome": outcome,
         }
-        guarded = self._replay_guard(operation_key)
-        if guarded is not None:
-            return guarded
-        guarded = self._logical_replay_guard(
-            "SETTLE", "round_nonce", round_nonce, operation_key, include_final=False
-        )
-        if guarded is not None:
-            return guarded
-        reason = self._identity_mismatch()
-        if reason is not None:
-            result.update({"state": "FAILED", "reason": reason})
-            return self._remember(result)
-        if outcome not in _OUTCOME_CODES:
-            result.update({"state": "FAILED", "reason": "INVALID_OUTCOME"})
-            return self._remember(result)
-        round_view = self._get_round(round_nonce)
-        if not round_view["exists"]:
-            result.update({"state": "FAILED", "reason": "UNKNOWN_ROUND"})
-            return self._remember(result)
-        if round_view["settled"]:
-            result.update({"state": "FAILED", "reason": "ALREADY_SETTLED"})
-            return self._remember(result)
-        if round_view["openPrincipal"] == 0:
-            result.update({"state": "FAILED", "reason": "NO_OPEN_PRINCIPAL"})
-            return self._remember(result)
+        with self._serialized_region(operation_key):
+            guarded = self._replay_guard(operation_key)
+            if guarded is not None:
+                return guarded
+            guarded = self._logical_replay_guard(
+                "SETTLE", "round_nonce", round_nonce, operation_key, include_final=False
+            )
+            if guarded is not None:
+                return guarded
+            reason = self._identity_mismatch()
+            if reason is not None:
+                result.update({"state": "FAILED", "reason": reason})
+                return self._remember(result)
+            if outcome not in _OUTCOME_CODES:
+                result.update({"state": "FAILED", "reason": "INVALID_OUTCOME"})
+                return self._remember(result)
+            round_view = self._get_round(round_nonce)
+            if not round_view["exists"]:
+                result.update({"state": "FAILED", "reason": "UNKNOWN_ROUND"})
+                return self._remember(result)
+            if round_view["settled"]:
+                result.update({"state": "FAILED", "reason": "ALREADY_SETTLED"})
+                return self._remember(result)
+            if round_view["openPrincipal"] == 0:
+                result.update({"state": "FAILED", "reason": "NO_OPEN_PRINCIPAL"})
+                return self._remember(result)
 
-        data = _call_data(
-            "settle", ("uint256", "uint8"), (round_nonce, _OUTCOME_CODES[outcome])
-        )
-        try:
-            with self._send_lock:
-                tx_hash = self._send(self._settler_key, self.vault, 0, data, gas=250_000)
-        except AnvilRpcError as exc:
-            result.update({"state": "FAILED", "reason": "REVERTED", "detail": str(exc)})
-            return self._remember(result)
+            data = _call_data(
+                "settle", ("uint256", "uint8"), (round_nonce, _OUTCOME_CODES[outcome])
+            )
+            try:
+                tx_hash = self._send(
+                    self._settler_key, self.vault, 0, data, gas=250_000
+                )
+            except AnvilRpcError as exc:
+                result.update(
+                    {"state": "FAILED", "reason": "REVERTED", "detail": str(exc)}
+                )
+                return self._remember(result)
 
-        result["tx_hash"] = tx_hash
-        result["state"] = "PENDING"
-        self._remember(result)
+            result["tx_hash"] = tx_hash
+            result["state"] = "PENDING"
+            self._remember(result)
         receipt = self._wait_receipt(tx_hash)
         if receipt is None:
             result.update({"state": "UNCERTAIN", "reason": "NO_RECEIPT"})
@@ -392,44 +396,50 @@ class AnvilChainPort:
             "claim_id": claim_id,
             "payee": payee,
         }
-        guarded = self._replay_guard(operation_key)
-        if guarded is not None:
-            return guarded
-        guarded = self._logical_replay_guard(
-            "CLAIM", "claim_id", claim_id, operation_key, include_final=False
-        )
-        if guarded is not None:
-            return guarded
-        if to_checksum_address(payee) != self._payee:
-            result.update({"state": "FAILED", "reason": "WRONG_PAYEE"})
-            return self._remember(result)
-        reason = self._identity_mismatch()
-        if reason is not None:
-            result.update({"state": "FAILED", "reason": reason})
-            return self._remember(result)
-        amount = self._claim_amount(claim_id)
-        if amount is None:
-            result.update({"state": "FAILED", "reason": "UNKNOWN_CLAIM"})
-            return self._remember(result)
-        available = int(self._view("claimable", (self._payee,)))
-        if amount == 0 or available < amount:
-            result.update({"state": "FAILED", "reason": "NO_OUTSTANDING_CLAIM"})
-            return self._remember(result)
-
-        data = _call_data("claim", ("uint256",), (amount,))
-        try:
-            with self._send_lock:
-                tx_hash = self._send(self._claimer_key, self.vault, 0, data, gas=250_000)
-        except AnvilRpcError as exc:
-            result.update(
-                {"state": "FAILED", "reason": "TRANSFER_REVERTED", "detail": str(exc)}
+        with self._serialized_region(operation_key):
+            guarded = self._replay_guard(operation_key)
+            if guarded is not None:
+                return guarded
+            guarded = self._logical_replay_guard(
+                "CLAIM", "claim_id", claim_id, operation_key, include_final=False
             )
-            return self._remember(result)
+            if guarded is not None:
+                return guarded
+            if to_checksum_address(payee) != self._payee:
+                result.update({"state": "FAILED", "reason": "WRONG_PAYEE"})
+                return self._remember(result)
+            reason = self._identity_mismatch()
+            if reason is not None:
+                result.update({"state": "FAILED", "reason": reason})
+                return self._remember(result)
+            amount = self._claim_amount(claim_id)
+            if amount is None:
+                result.update({"state": "FAILED", "reason": "UNKNOWN_CLAIM"})
+                return self._remember(result)
+            available = int(self._view("claimable", (self._payee,)))
+            if amount == 0 or available < amount:
+                result.update({"state": "FAILED", "reason": "NO_OUTSTANDING_CLAIM"})
+                return self._remember(result)
 
-        result["tx_hash"] = tx_hash
-        result["amount_wei"] = str(amount)
-        result["state"] = "PENDING"
-        self._remember(result)
+            data = _call_data("claim", ("uint256",), (amount,))
+            try:
+                tx_hash = self._send(
+                    self._claimer_key, self.vault, 0, data, gas=250_000
+                )
+            except AnvilRpcError as exc:
+                result.update(
+                    {
+                        "state": "FAILED",
+                        "reason": "TRANSFER_REVERTED",
+                        "detail": str(exc),
+                    }
+                )
+                return self._remember(result)
+
+            result["tx_hash"] = tx_hash
+            result["amount_wei"] = str(amount)
+            result["state"] = "PENDING"
+            self._remember(result)
         receipt = self._wait_receipt(tx_hash)
         if receipt is None:
             result.update({"state": "UNCERTAIN", "reason": "NO_RECEIPT"})
@@ -451,41 +461,47 @@ class AnvilChainPort:
             "reward_id": reward_id,
             "amount_wei": str(amount_wei),
         }
-        guarded = self._replay_guard(operation_key)
-        if guarded is not None:
-            return guarded
-        guarded = self._logical_replay_guard(
-            "REWARD", "reward_id", reward_id, operation_key, include_final=True
-        )
-        if guarded is not None:
-            return guarded
-        reason = self._identity_mismatch()
-        if reason is not None:
-            result.update({"state": "FAILED", "reason": reason})
-            return self._remember(result)
-        if amount_wei <= 0:
-            result.update({"state": "FAILED", "reason": "ZERO_REWARD"})
-            return self._remember(result)
-        if self._view("rewardAllocated", (reward_id,)):
-            result.update({"state": "FAILED", "reason": "REWARD_ALREADY_ALLOCATED"})
-            return self._remember(result)
-        if amount_wei > int(self._view("unallocatedPot")):
-            result.update({"state": "FAILED", "reason": "REWARD_EXCEEDS_POT"})
-            return self._remember(result)
+        with self._serialized_region(operation_key):
+            guarded = self._replay_guard(operation_key)
+            if guarded is not None:
+                return guarded
+            guarded = self._logical_replay_guard(
+                "REWARD", "reward_id", reward_id, operation_key, include_final=True
+            )
+            if guarded is not None:
+                return guarded
+            reason = self._identity_mismatch()
+            if reason is not None:
+                result.update({"state": "FAILED", "reason": reason})
+                return self._remember(result)
+            if amount_wei <= 0:
+                result.update({"state": "FAILED", "reason": "ZERO_REWARD"})
+                return self._remember(result)
+            if self._view("rewardAllocated", (reward_id,)):
+                result.update(
+                    {"state": "FAILED", "reason": "REWARD_ALREADY_ALLOCATED"}
+                )
+                return self._remember(result)
+            if amount_wei > int(self._view("unallocatedPot")):
+                result.update({"state": "FAILED", "reason": "REWARD_EXCEEDS_POT"})
+                return self._remember(result)
 
-        data = _call_data(
-            "allocateReward", ("uint256", "uint256"), (reward_id, amount_wei)
-        )
-        try:
-            with self._send_lock:
-                tx_hash = self._send(self._settler_key, self.vault, 0, data, gas=250_000)
-        except AnvilRpcError as exc:
-            result.update({"state": "FAILED", "reason": "REVERTED", "detail": str(exc)})
-            return self._remember(result)
+            data = _call_data(
+                "allocateReward", ("uint256", "uint256"), (reward_id, amount_wei)
+            )
+            try:
+                tx_hash = self._send(
+                    self._settler_key, self.vault, 0, data, gas=250_000
+                )
+            except AnvilRpcError as exc:
+                result.update(
+                    {"state": "FAILED", "reason": "REVERTED", "detail": str(exc)}
+                )
+                return self._remember(result)
 
-        result["tx_hash"] = tx_hash
-        result["state"] = "PENDING"
-        self._remember(result)
+            result["tx_hash"] = tx_hash
+            result["state"] = "PENDING"
+            self._remember(result)
         receipt = self._wait_receipt(tx_hash)
         if receipt is None:
             result.update({"state": "UNCERTAIN", "reason": "NO_RECEIPT"})
@@ -652,6 +668,15 @@ class AnvilChainPort:
         if block is None:
             return None
         return datetime.fromtimestamp(int(block["timestamp"], 16), tz=UTC).isoformat()
+
+    def _serialized_region(self, operation_key: str):
+        """One serialized region per logical ID around guard, send and register.
+
+        Guard checks may only run while this region is held, so a second key
+        carrying the same logical ID cannot pass the lookup and broadcast its
+        own transaction before the first registers its in-flight action.
+        """
+        return self._send_lock
 
     def _replay_guard(self, operation_key: str) -> dict[str, Any] | None:
         """Return the cached result a replay must honour, or None to retry."""
