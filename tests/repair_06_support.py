@@ -42,8 +42,9 @@ def deploy(
     receipt_timeout: float = 0.2,
     confirmation_timeout: float = 0.2,
     replacement_after: float = 30.0,
+    port_class=AnvilChainPort,
 ) -> AnvilChainPort:
-    return deploy_vault(
+    base = deploy_vault(
         url,
         depositor=DEPOSITOR,
         payee=PAYEE,
@@ -58,10 +59,26 @@ def deploy(
         confirmation_timeout=confirmation_timeout,
         replacement_after=replacement_after,
     )
+    if port_class is AnvilChainPort:
+        return base
+    return port_class(
+        rpc_url=url,
+        vault=base.vault,
+        depositor_key=DEPOSITOR_KEY,
+        settler_key=SETTLER_KEY,
+        payee=PAYEE,
+        abi=abi,
+        state_path=state_path,
+        confirmations=confirmations,
+        receipt_timeout=receipt_timeout,
+        confirmation_timeout=confirmation_timeout,
+        replacement_after=replacement_after,
+    )
 
 
 def reconnect(port: AnvilChainPort, url, abi, **kwargs) -> AnvilChainPort:
-    return AnvilChainPort(
+    port_class = kwargs.pop("port_class", AnvilChainPort)
+    return port_class(
         rpc_url=url,
         vault=port.vault,
         depositor_key=DEPOSITOR_KEY,
