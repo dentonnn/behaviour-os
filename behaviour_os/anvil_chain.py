@@ -60,6 +60,9 @@ _ROUND_TYPE = "(uint256,uint256,uint256,address,uint8,bool,bool)"
 _OUTCOME_CODES = {"HIT": 1, "MISS": 2, "VOID": 3}
 _OUTCOME_NAMES = {1: "HIT", 2: "MISS", 3: "VOID"}
 _IN_FLIGHT_STATES = ("PENDING", "UNCERTAIN", "SUBMITTED")
+_REORG_PENDING = "REORG_PENDING"
+_REORG_REVERTED = "REORG_REVERTED"
+_REORG_LOST = "REORG_LOST"
 _LOGICAL_ID_FIELDS = {
     "SETTLE": "round_nonce",
     "CLAIM": "claim_id",
@@ -70,6 +73,7 @@ CONFIRMATION_DEPTH = 2
 DEFAULT_RECEIPT_TIMEOUT = 2.0
 DEFAULT_CONFIRMATION_TIMEOUT = 5.0
 DEFAULT_REPLACEMENT_AFTER = 30.0
+DEFAULT_REORG_RECOVERY_HORIZON = 30.0
 
 _ROUND_SETTLED_TOPIC = "0x" + keccak(
     text="RoundSettled(uint256,uint8,uint256,address,uint256)"
@@ -263,6 +267,7 @@ class AnvilChainPort:
         receipt_timeout: float = DEFAULT_RECEIPT_TIMEOUT,
         confirmation_timeout: float = DEFAULT_CONFIRMATION_TIMEOUT,
         replacement_after: float = DEFAULT_REPLACEMENT_AFTER,
+        reorg_recovery_horizon: float = DEFAULT_REORG_RECOVERY_HORIZON,
     ) -> None:
         if confirmations < 1:
             raise ValueError("confirmations must be at least one canonical block")
@@ -281,6 +286,7 @@ class AnvilChainPort:
         self.receipt_timeout = float(receipt_timeout)
         self.confirmation_timeout = float(confirmation_timeout)
         self.replacement_after = float(replacement_after)
+        self.reorg_recovery_horizon = float(reorg_recovery_horizon)
         self._send_lock = threading.RLock()
         self._state_lock = threading.Lock()
         self._actions: dict[str, dict[str, Any]] = {}
@@ -594,6 +600,8 @@ class AnvilChainPort:
         action = self._actions.get(operation_key)
         if action is None:
             return {"state": "MISSING", "operation_key": operation_key}
+        if action.get("state") == _REORG_PENDING:
+            return self._reconcile_reorg_pending(action)
         if action.get("state") in _IN_FLIGHT_STATES:
             return self._reconcile_in_flight(action)
         if action.get("state") == "CONFIRMED":
@@ -736,13 +744,17 @@ class AnvilChainPort:
     ) -> dict[str, Any]:
         # Clause 6 extended to sends: every broadcast (first send, replacement,
         # identical rebroadcast, retry) is positively identity-verified before
-        # the transaction is signed or submitted. Failure is a typed stop.
-        problem = self._pre_send_identity_problem(expected_chain_id)
+        # the transaction is signed or submitted. Failure is a typed stop. The
+        # verified chain identity is captured ONCE and is the value signed;
+        # there is no re-read between the gate and the signature.
+        problem, verified_chain_id = self._pre_send_identity_snapshot(
+            expected_chain_id
+        )
         if problem is not None:
             state, reason, _detail = problem
             raise PreSendIdentityStop(state, reason)
         account = Account.from_key(private_key)
-        chain_id = _hex_value(self.rpc.call("eth_chainId"))
+        chain_id = self._signing_chain_id(int(verified_chain_id))
         if nonce is None:
             nonce = _hex_value(
                 self.rpc.call("eth_getTransactionCount", [account.address, "pending"])
@@ -1069,33 +1081,44 @@ class AnvilChainPort:
             result["pot_wei"] = str(self._view("unallocatedPot"))
         return result
 
-    def _pre_send_identity_problem(
+    def _pre_send_identity_snapshot(
         self, expected_chain_id: int | str | None = None
-    ) -> tuple[str, str, str | None] | None:
-        """Positive identity gate for every broadcast, including recovery sends.
+    ) -> tuple[tuple[str, str, str | None] | None, int | None]:
+        """Capture verified identity once for one signing region.
 
         The stored chain ID is part of the frozen intent: it is compared with
         the vault's immutable chainId() and the live chain, and it is never
         rewritten. An unavailable vault identity is a typed stop, not a
-        pass-by-omission.
+        pass-by-omission. The returned chain ID is the identity the caller
+        signs; no second read may replace it.
         """
         try:
             current_chain = _hex_value(self.rpc.call("eth_chainId"))
         except AnvilRpcError:
-            return ("UNCERTAIN", "RPC_UNAVAILABLE", None)
+            return ("UNCERTAIN", "RPC_UNAVAILABLE", None), None
         vault_chain = self._vault_chain_id()
         if vault_chain is None:
-            return ("UNCERTAIN", "IDENTITY_UNAVAILABLE", None)
+            return ("UNCERTAIN", "IDENTITY_UNAVAILABLE", None), None
         if vault_chain != current_chain:
-            return ("MISMATCH", "WRONG_CHAIN_ID", None)
+            return ("MISMATCH", "WRONG_CHAIN_ID", None), None
         if expected_chain_id is not None:
             try:
                 stored_chain = int(expected_chain_id)
             except (TypeError, ValueError):
-                return ("MISMATCH", "WRONG_CHAIN_ID", None)
+                return ("MISMATCH", "WRONG_CHAIN_ID", None), None
             if stored_chain != vault_chain:
-                return ("MISMATCH", "WRONG_CHAIN_ID", None)
-        return None
+                return ("MISMATCH", "WRONG_CHAIN_ID", None), None
+        return None, int(vault_chain)
+
+    def _pre_send_identity_problem(
+        self, expected_chain_id: int | str | None = None
+    ) -> tuple[str, str, str | None] | None:
+        problem, _chain_id = self._pre_send_identity_snapshot(expected_chain_id)
+        return problem
+
+    def _signing_chain_id(self, verified_chain_id: int) -> int:
+        """The verified identity is the value signed; never re-read here."""
+        return int(verified_chain_id)
 
     def _chain_identity_problem(
         self, result: dict[str, Any]
@@ -1594,42 +1617,135 @@ class AnvilChainPort:
             )
         except AnvilRpcError:
             return dict(action)
-        if canonical is None or str(canonical.get("hash", "")).lower() != str(
-            block_hash
-        ).lower():
-            updated = dict(action)
-            # Transaction identity is part of the frozen intent. A hash that
-            # re-mined into a different block is still the original; recognise
-            # it, including a superseded original, and finalize instead of
-            # discarding it for a fresh nonce.
-            try:
-                _found, receipt = self._receipt_for_action(updated)
-            except AnvilRpcError:
-                receipt = None
-            if receipt is not None:
-                try:
-                    return self._remember(
-                        self._finalize_with_identity(updated, receipt)
-                    )
-                except AnvilRpcError:
-                    pass
-            for key in (
-                "receipt",
-                "block_number",
-                "block_hash",
-                "confirmations",
-                "confirmed_at",
-            ):
-                updated.pop(key, None)
-            updated.update(
-                {
-                    "state": "UNCERTAIN",
-                    "reason": "REORG_ROLLBACK",
-                    "resubmit_ready": True,
-                }
-            )
-            return self._remember(updated)
-        return dict(action)
+        canonical_hash = (
+            str(canonical.get("hash", "")).lower() if canonical is not None else ""
+        )
+        if canonical is not None and canonical_hash == str(block_hash).lower():
+            return dict(action)
+        # The block that carried the frozen confirmation is no longer canonical.
+        # The transaction identity is part of the frozen intent, so the reorg
+        # handler looks for that same transaction before deciding any outcome.
+        return self._reconcile_reorged_confirmation(
+            action, int(block_number), str(block_hash)
+        )
+
+    def _reconcile_reorged_confirmation(
+        self,
+        action: dict[str, Any],
+        invalidated_block_number: int,
+        invalidated_block_hash: str,
+    ) -> dict[str, Any]:
+        """Apply the reorg/re-mine exception table to a stored confirmation.
+
+        The original record is the preserved payload: state and block identity
+        may move, but pot fields, receipt and hash are never resampled here.
+        """
+        original = dict(action)
+        original["invalidated_block_hash"] = str(invalidated_block_hash)
+        original["invalidated_block_number"] = int(invalidated_block_number)
+        try:
+            _found, receipt = self._receipt_for_action(original)
+        except AnvilRpcError:
+            receipt = None
+        if receipt is not None:
+            if _hex_value(receipt["status"]) == 1:
+                return self._remember(
+                    self._restore_confirmed_payload(original, receipt)
+                )
+            return self._remember(self._reorg_reverted_record(original, receipt))
+        pending = dict(original)
+        pending.update(
+            {
+                "state": _REORG_PENDING,
+                "reason": _REORG_PENDING,
+                "reorg_pending_since": time.time(),
+            }
+        )
+        pending.pop("resubmit_ready", None)
+        pending.pop("recovery", None)
+        return self._remember(pending)
+
+    def _reconcile_reorg_pending(self, action: dict[str, Any]) -> dict[str, Any]:
+        """Wait for the same transaction; never rebroadcast a reorged record."""
+        current = dict(action)
+        try:
+            _found, receipt = self._receipt_for_action(current)
+        except AnvilRpcError:
+            return dict(current)
+        if receipt is not None:
+            if _hex_value(receipt["status"]) == 1:
+                return self._remember(
+                    self._restore_confirmed_payload(current, receipt)
+                )
+            return self._remember(self._reorg_reverted_record(current, receipt))
+        if self._reorg_horizon_expired(current):
+            lost = dict(current)
+            lost.update({"state": _REORG_LOST, "reason": _REORG_LOST})
+            lost.pop("reorg_pending_since", None)
+            lost.pop("resubmit_ready", None)
+            lost.pop("recovery", None)
+            return self._remember(lost)
+        return dict(current)
+
+    def _restore_confirmed_payload(
+        self, preserved: dict[str, Any], receipt: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Restore CONFIRMED from the preserved payload with the new identity.
+
+        Only the block position and its coherent receipt move; every behavioural
+        fact of the first confirmation (pots, claim fields, hash) is retained.
+        """
+        restored = dict(preserved)
+        restored["receipt"] = self._receipt_summary(receipt)
+        restored["block_number"] = int(receipt["blockNumber"], 16)
+        restored["block_hash"] = receipt["blockHash"]
+        restored["confirmations"] = self._confirmation_depth_safe(
+            restored["block_number"]
+        )
+        restored["confirmed_at"] = self._block_time(receipt["blockNumber"])
+        restored.update({"state": "CONFIRMED", "reason": None})
+        for marker in (
+            "reorg_pending_since",
+            "invalidated_block_hash",
+            "invalidated_block_number",
+            "reorg_receipt",
+            "reverted_block_hash",
+            "reverted_block_number",
+            "resubmit_ready",
+            "recovery",
+            "detail",
+        ):
+            restored.pop(marker, None)
+        return restored
+
+    def _reorg_reverted_record(
+        self, preserved: dict[str, Any], receipt: dict[str, Any]
+    ) -> dict[str, Any]:
+        """The money did not survive the re-mine: an operator-review stop.
+
+        The original confirmed payload stays intact for inspection; the
+        reverted receipt is attached as separate evidence. No retry is armed.
+        """
+        reverted = dict(preserved)
+        reverted.update(
+            {
+                "state": _REORG_REVERTED,
+                "reason": _REORG_REVERTED,
+                "reorg_receipt": self._receipt_summary(receipt),
+                "reverted_block_hash": receipt.get("blockHash"),
+                "reverted_block_number": int(receipt["blockNumber"], 16),
+            }
+        )
+        reverted.pop("reorg_pending_since", None)
+        reverted.pop("resubmit_ready", None)
+        reverted.pop("recovery", None)
+        return reverted
+
+    def _reorg_horizon_expired(self, action: dict[str, Any]) -> bool:
+        since = action.get("reorg_pending_since")
+        if since is None:
+            return False
+        return time.time() - float(since) >= float(self.reorg_recovery_horizon)
 
     def _serialized_region(self, operation_key: str):
         """One serialized region per logical ID around guard, send and register.
@@ -1885,36 +2001,50 @@ class AnvilChainPort:
         """Store an action unless it would rewrite an already-confirmed result.
 
         CONFIRMED is write-once. Every writer of action state funnels through
-        here, so a late finalization, a stale receipt timeout, a reconciliation
-        or a recovery sweep touching a confirmed action returns the stored
-        confirmation verbatim instead of resampling or downgrading it. In-flight
-        actions still finalize normally; only confirmed results are frozen.
+        here. The only permitted transitions are the binding reorg/re-mine
+        exception table: REORG_PENDING/REORG_REVERTED preserve the payload, and
+        a same-transaction re-mine moves only the block position. Everything
+        else returns the stored confirmation verbatim, including stale events.
         """
         with self._state_lock:
             existing = self._stored_confirmation(result)
             if existing is not None:
                 key = existing["operation_key"]
-                if self._is_reorg_rollback(existing, result):
-                    # A reorg removed the block that carried the frozen
-                    # confirmation: the projection must roll back so recovery
-                    # can re-mine the same intent. Stale timers and late
-                    # finalizations are still refused below.
+                if self._is_stale_reorg_event(existing, result):
+                    # A delayed event for an older generation never downgrades
+                    # a newer canonical confirmation.
+                    return dict(existing)
+                if self._is_reorg_event(existing, result):
                     self._actions[key] = dict(result)
                     self._persist()
                     return dict(result)
                 if self._is_remined(existing, result):
                     # The same frozen transaction mined into a new canonical
-                    # block. Only the chain position moves; every behavioural
-                    # fact of the first confirmation is preserved verbatim.
+                    # block. The payload is preserved verbatim; the block
+                    # identity and its nested receipt move together.
                     updated = dict(existing)
                     for field in (
                         "block_hash",
                         "block_number",
                         "confirmations",
                         "confirmed_at",
+                        "receipt",
                     ):
                         if result.get(field) is not None:
                             updated[field] = result[field]
+                    updated.update({"state": "CONFIRMED", "reason": None})
+                    for marker in (
+                        "reorg_pending_since",
+                        "invalidated_block_hash",
+                        "invalidated_block_number",
+                        "reorg_receipt",
+                        "reverted_block_hash",
+                        "reverted_block_number",
+                        "resubmit_ready",
+                        "recovery",
+                        "detail",
+                    ):
+                        updated.pop(marker, None)
                     self._actions[key] = updated
                     self._persist()
                     return dict(updated)
@@ -1924,13 +2054,24 @@ class AnvilChainPort:
             return dict(result)
 
     @staticmethod
-    def _is_reorg_rollback(
+    def _is_stale_reorg_event(
         existing: dict[str, Any], result: dict[str, Any]
     ) -> bool:
+        """True when the event invalidates a block older than the stored one."""
+        if existing.get("state") != "CONFIRMED":
+            return False
+        invalidated = result.get("invalidated_block_hash")
+        existing_hash = existing.get("block_hash")
+        if not invalidated or not existing_hash:
+            return False
+        return str(invalidated).lower() != str(existing_hash).lower()
+
+    @staticmethod
+    def _is_reorg_event(existing: dict[str, Any], result: dict[str, Any]) -> bool:
         return (
             existing.get("state") == "CONFIRMED"
-            and result.get("state") == "UNCERTAIN"
-            and result.get("reason") == "REORG_ROLLBACK"
+            and result.get("state")
+            in (_REORG_PENDING, _REORG_REVERTED, _REORG_LOST)
             and str(existing.get("tx_hash") or "").lower()
             == str(result.get("tx_hash") or "").lower()
         )
@@ -2005,6 +2146,7 @@ def deploy_vault(
     receipt_timeout: float = DEFAULT_RECEIPT_TIMEOUT,
     confirmation_timeout: float = DEFAULT_CONFIRMATION_TIMEOUT,
     replacement_after: float = DEFAULT_REPLACEMENT_AFTER,
+    reorg_recovery_horizon: float = DEFAULT_REORG_RECOVERY_HORIZON,
 ) -> AnvilChainPort:
     if abi is None or bytecode is None:
         abi, bytecode = load_vault_artifact(project_root)
@@ -2056,4 +2198,5 @@ def deploy_vault(
         receipt_timeout=receipt_timeout,
         confirmation_timeout=confirmation_timeout,
         replacement_after=replacement_after,
+        reorg_recovery_horizon=reorg_recovery_horizon,
     )

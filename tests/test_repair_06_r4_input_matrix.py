@@ -79,10 +79,31 @@ def _skip_reason(
     impossible to persist or observe; every other combination is tested.
     """
     if txid == "NO_HASH":
-        if receipt != "ABSENT":
+        if surface == "CLAIM":
+            if receipt != "ABSENT":
+                return (
+                    "clause 8: claims have no event-based entitlement "
+                    "reconstruction, so a hashless claim cannot have a receipt"
+                )
+            if nonce != "FREE":
+                return (
+                    "clause 8: a hashless claim persisted no signed submission "
+                    "evidence, so this intent cannot have consumed a sender nonce"
+                )
+            return None
+        if receipt in ("PRESENT_1", "HIDDEN"):
+            if nonce != "CONSUMED_BY_ORIGINAL":
+                return (
+                    "clauses 3/4: a mined receipt necessarily consumed the "
+                    "sender nonce; FREE contradicts the receipt"
+                )
+            # Reachable clause-8 cells: an event-fetch outage leaves a hashless
+            # record although the settlement/reward transaction actually mined.
+            return None
+        if receipt == "PRESENT_0":
             return (
-                "clause 8: submission evidence is written before broadcast, so "
-                "a hashless record cannot have an active or superseded receipt"
+                "clause 8: a reverted transaction emitted no event, so a "
+                "hashless record has no evidence to reconcile"
             )
         if nonce != "FREE":
             return (
@@ -137,8 +158,7 @@ class ScenarioRpc:
 
         self.stored_nonce = 10 if nonce != "FREE" or txid == "NO_HASH" else 10
         self.latest_nonce = (
-            self.stored_nonce if (nonce == "FREE" or txid == "NO_HASH")
-            else self.stored_nonce + 1
+            self.stored_nonce + 1 if nonce != "FREE" else self.stored_nonce
         )
 
         self.event_log = self._make_event_log() if self.effect_exists else None

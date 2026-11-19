@@ -81,18 +81,16 @@ def _run_replacement_scenario(url, abi, bytecode, port_class=AnvilChainPort):
     settle_round(port, 2, "HIT")
     assert claimable(port) == 200
 
-    snapshot = rpc_call(url, "evm_snapshot", [])
-    claimed = port.claim("claim-once", "claim:1:refund", PAYEE)
-    assert claimed["state"] == "CONFIRMED"
-    assert claimable(port) == 100
-    assert rpc_call(url, "evm_revert", [snapshot]) is True
-    assert claimable(port) == 200
-
     _set_automine(url, False)
     try:
-        armed = port.action_status("claim-once")
-        assert armed["state"] == "UNCERTAIN"
-        assert armed.get("resubmit_ready") is True
+        claimed = port.claim("claim-once", "claim:1:refund", PAYEE)
+        assert claimed["state"] == "UNCERTAIN", claimed
+        assert claimable(port) == 200
+        rpc_call(url, "anvil_dropTransaction", [claimed["tx_hash"]])
+        armed = dict(port._actions["claim-once"])
+        armed["resubmit_ready"] = True
+        port._remember(armed)
+        assert port._actions["claim-once"].get("resubmit_ready") is True
 
         original_call = port.rpc.call
         counts = {"broadcasts": 0}

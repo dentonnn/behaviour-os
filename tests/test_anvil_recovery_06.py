@@ -14,6 +14,7 @@ from behaviour_os.anvil_chain import (
     load_vault_artifact,
 )
 from tests.anvil_support import PROJECT_ROOT, anvil_node, foundry_tool, rpc_call
+from tests.repair_06_support import wait_receipt
 from tests.support import FakeCorosPort, MutableClock, at, make_engine
 
 DAY1 = "2030-01-01"
@@ -357,6 +358,7 @@ def test_local_reorg_rolls_back_projection_and_reconciles_the_same_intent(
     snapshot = rpc_call(url, "evm_snapshot", [])
     first = engine.settle(local_date=DAY1, request_id="settle-1")
     assert first["settlement"]["state"] == "CONFIRMED"
+    original = dict(port._actions[first["operation_key"]])
     old_hash = first["settlement"]["block_hash"]
     old_number = first["settlement"]["block_number"]
     old_timestamp = int(
@@ -366,6 +368,20 @@ def test_local_reorg_rolls_back_projection_and_reconciles_the_same_intent(
 
     assert rpc_call(url, "evm_revert", [snapshot]) is True
     rpc_call(url, "evm_setNextBlockTimestamp", [old_timestamp + 100])
+
+    # A reorged-out confirmation waits for the same transaction; recovery
+    # restores CONFIRMED with the new block identity when it re-mines.
+    submission = port._prepare_and_send(
+        port._settler_key,
+        port.vault,
+        0,
+        original["data"],
+        gas=int(original["gas"]),
+        nonce=int(original["nonce"]),
+        gas_price=int(original["gas_price"]),
+    )
+    assert submission["tx_hash"].lower() == original["tx_hash"].lower()
+    wait_receipt(url, original["tx_hash"])
     engine.recover()
 
     status = engine.status(DAY1)

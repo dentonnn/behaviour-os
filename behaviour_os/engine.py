@@ -67,6 +67,10 @@ def _recovery_state(state: str, reason: str | None) -> str:
         return "OPERATOR_REVIEW"
     if state in ("PENDING", "SUBMITTED"):
         return "AWAITING_CONFIRMATIONS"
+    if state == "REORG_PENDING":
+        return "AWAITING_RECONCILIATION"
+    if state in ("REORG_REVERTED", "REORG_LOST"):
+        return "OPERATOR_REVIEW"
     if state == "UNCERTAIN":
         return "AWAITING_RECONCILIATION"
     if state == "QUEUED":
@@ -1975,7 +1979,18 @@ class Engine:
                 status = self.chain.action_status(action["operation_key"])
                 if status.get("state", "MISSING") == "MISSING":
                     continue
-                if status.get("state") == action["state"]:
+                stored = {}
+                if action["receipt_json"]:
+                    try:
+                        stored = json.loads(action["receipt_json"])
+                    except (TypeError, ValueError):
+                        stored = {}
+                same_state = status.get("state") == action["state"]
+                same_position = (
+                    status.get("block_hash") == stored.get("block_hash")
+                    and status.get("tx_hash") == action["tx_hash"]
+                )
+                if same_state and same_position:
                     continue
                 self._apply_action_result(conn, action, status, now)
                 reconciled.append(

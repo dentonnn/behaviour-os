@@ -26,6 +26,7 @@ ATTEMPTS = 10
 STORED_CHAIN_ID = 31337
 CHANGED_CHAIN_ID = 31338
 PATHS = ("REPLACE", "REBROADCAST")
+_REAL_SIGN = chain_module.Account.sign_transaction
 
 
 class ReReadingSendPort(AnvilChainPort):
@@ -71,11 +72,10 @@ def _armed_in_flight(url, abi, bytecode, path: str, port_class=AnvilChainPort):
 
 def _capture_signed_chain(monkeypatch) -> dict:
     captured: dict = {}
-    real_sign = chain_module.Account.sign_transaction
 
     def sign(transaction, private_key):
         captured["chain_id"] = transaction.get("chainId")
-        return real_sign(transaction, private_key)
+        return _REAL_SIGN(transaction, private_key)
 
     monkeypatch.setattr(chain_module.Account, "sign_transaction", sign)
     return captured
