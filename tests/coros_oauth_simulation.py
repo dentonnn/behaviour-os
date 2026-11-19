@@ -81,6 +81,7 @@ class FakeOAuthHttpLayer:
         self._access: dict[str, str] = {}
         self._refresh: dict[str, str] = {}
         self._counter = 0
+        self._authorization_counter = 0
 
     def request(
         self,
@@ -179,7 +180,8 @@ class FakeOAuthHttpLayer:
         self.authorization_challenge_method = method
         scope = first("scope") or ""
         self.scopes_requested = scope.split()
-        code = "simulated-code-1"
+        self._authorization_counter += 1
+        code = f"simulated-code-{self._authorization_counter}"
         self._codes[code] = {
             "challenge": challenge,
             "client_id": self.client_id,

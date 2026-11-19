@@ -25,6 +25,13 @@ STEPS_FIELD = re.compile(r"(?m)(?:^|\|)\s*Steps\s*:\s*([^|\n]*)")
 STEPS_VALUE = re.compile(r"^(?:\d+|\d{1,3}(?:,\d{3})+)$")
 DRIFT_MARKERS = re.compile(r"(?im)^\s*(?:\{|\[|Date\s*:|Step Count\s*:)")
 OBSERVED_RESPONSE_HEADER = re.compile(r"(?m)^\s*Daily Health Data\b")
+DUPLICATE_FIELDS = (
+    ("Steps", "STEPS"),
+    ("Calories", "CALORIES"),
+    ("Floors", "FLOORS"),
+    ("Exercise", "EXERCISE"),
+    ("Stress", "STRESS"),
+)
 
 
 @dataclass(frozen=True)
@@ -71,19 +78,28 @@ def _parse_raw_date(raw: str) -> date | None:
         return None
 
 
+def _field_values(block: str, label: str) -> list[str]:
+    pattern = re.compile(rf"(?m)(?:^|\|)\s*{re.escape(label)}\s*:\s*([^|\n]*)")
+    return [match.group(1).strip() for match in pattern.finditer(block)]
+
+
+def _normalized_field_value(value: str) -> str:
+    collapsed = " ".join(value.split()).lower()
+    return re.sub(r"(?<=\d),(?=\d)", "", collapsed)
+
+
+def _conflicting_field(block: str) -> str | None:
+    for label, token in DUPLICATE_FIELDS:
+        values = {_normalized_field_value(value) for value in _field_values(block, label)}
+        if len(values) > 1:
+            return f"CONFLICTING_{token}"
+    return None
+
+
 def _steps_from_block(block: str) -> tuple[int | None, str | None]:
-    values = [match.group(1).strip() for match in STEPS_FIELD.finditer(block)]
+    values = _field_values(block, "Steps")
     if not values:
         return None, "MISSING_STEPS"
-    if len(values) > 1:
-        normalized: set[int] = set()
-        for value in values:
-            if not STEPS_VALUE.match(value):
-                return None, "CONFLICTING_STEPS"
-            normalized.add(int(value.replace(",", "")))
-        if len(normalized) > 1:
-            return None, "CONFLICTING_STEPS"
-        return normalized.pop(), None
     value = values[0]
     if not STEPS_VALUE.match(value):
         return None, "INVALID_STEPS"
@@ -149,6 +165,9 @@ def parse_daily_health(text: str, *, days: int, window_end: date) -> ParseResult
             diagnostics.append(_diagnostic(raw, "OUT_OF_WINDOW", parsed_date))
             continue
         steps, reason = _steps_from_block(block)
+        conflict_reason = _conflicting_field(block)
+        if conflict_reason is not None:
+            steps, reason = None, conflict_reason
         in_window.setdefault(parsed_date, []).append(
             ParsedDay(
                 local_date=parsed_date,

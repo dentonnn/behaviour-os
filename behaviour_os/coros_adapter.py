@@ -152,6 +152,26 @@ class CorosAdapter:
             self._reason = reason
             self._disconnect_generation += 1
 
+    def _write_state(
+        self,
+        state: str,
+        reason: str | None,
+        *,
+        disconnect_generation: int | None = None,
+    ) -> bool:
+        """Write a non-terminal state unless a disconnection is authoritative."""
+        with self._state_lock:
+            if self._state == "DISCONNECTED":
+                return False
+            if (
+                disconnect_generation is not None
+                and self._disconnect_generation != disconnect_generation
+            ):
+                return False
+            self._state = state
+            self._reason = reason
+            return True
+
     def _refresh_credentials(self, generation_before: int) -> None:
         with self._refresh_lock:
             with self._state_lock:
@@ -159,8 +179,8 @@ class CorosAdapter:
                     raise self._unavailable()
                 if self._refresh_generation != generation_before:
                     return
-                self._state = "REFRESHING"
-                self._reason = None
+                disconnect_generation = self._disconnect_generation
+                self._write_state("REFRESHING", None)
                 current = self.credentials.load()
             try:
                 rotated = self.authenticator.refresh(current)
@@ -170,8 +190,9 @@ class CorosAdapter:
             self.credentials.save(rotated)
             with self._state_lock:
                 self._refresh_generation += 1
-                self._state = "CONNECTED"
-                self._reason = None
+                self._write_state(
+                    "CONNECTED", None, disconnect_generation=disconnect_generation
+                )
 
     def _fetch_once(self, days: int, read_state: dict[str, bool]) -> str:
         with self._state_lock:
@@ -197,6 +218,8 @@ class CorosAdapter:
             raise self._unavailable() from None
 
     def _read(self, days: int):
+        with self._state_lock:
+            disconnect_generation = self._disconnect_generation
         last_reason: str | None = None
         read_state = {"refreshed": False}
         for attempt in range(self.max_read_attempts):
@@ -219,9 +242,11 @@ class CorosAdapter:
             if attempt + 1 < self.max_read_attempts:
                 self.sleep(0.05 * (attempt + 1))
 
-        with self._state_lock:
-            self._state = "DEGRADED"
-            self._reason = last_reason or "UNAVAILABLE"
+        self._write_state(
+            "DEGRADED",
+            last_reason or "UNAVAILABLE",
+            disconnect_generation=disconnect_generation,
+        )
         raise self._unavailable()
 
     def fetch_daily_observations(self, days: int = 7) -> list[ObservationInput]:
@@ -229,17 +254,12 @@ class CorosAdapter:
             disconnect_generation = self._disconnect_generation
         parsed, received_at = self._read(days)
         with self._state_lock:
-            if (
-                self._state == "DISCONNECTED"
-                or self._disconnect_generation != disconnect_generation
-            ):
-                raced_disconnection = True
-            else:
-                raced_disconnection = False
-                self._state = "CONNECTED"
-                self._reason = None
+            wrote = self._write_state(
+                "CONNECTED", None, disconnect_generation=disconnect_generation
+            )
+            if wrote:
                 self._last_successful_fetch_at = received_at
-        if raced_disconnection:
+        if not wrote:
             raise self._unavailable()
 
         observations = [
