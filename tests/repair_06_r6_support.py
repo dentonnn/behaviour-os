@@ -32,11 +32,13 @@ class ReorgRpc:
         self.tx_hash = str(live_receipt["transactionHash"])
         self.mode = "canonical"
         self.replacement: dict | None = None
+        self.new_block_hash: str | None = None
         self.broadcasts = 0
 
     def reorg(self, mode: str) -> "ReorgRpc":
         self.mode = mode
         self.replacement = None
+        self.new_block_hash = None
         return self
 
     def remine(
@@ -44,6 +46,7 @@ class ReorgRpc:
     ) -> "ReorgRpc":
         number = self.block_number if block_number is None else int(block_number)
         self.mode = "remined" if status == "0x1" else "reverted"
+        self.new_block_hash = block_hash
         self.replacement = {
             **self.live_receipt,
             "transactionHash": self.tx_hash,
@@ -71,7 +74,14 @@ class ReorgRpc:
                 except (TypeError, ValueError):
                     number = None
                 if number == self.block_number:
-                    return None
+                    if self.mode == "missing":
+                        return None
+                    if self.new_block_hash is not None:
+                        return {
+                            "hash": self.new_block_hash,
+                            "number": hex(number),
+                            "timestamp": "0x1",
+                        }
             if (
                 method == "eth_getTransactionReceipt"
                 and params
