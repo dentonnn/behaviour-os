@@ -200,6 +200,35 @@ delivered for Denton's review (`02-concept-revision-v1.md`).
   Non-blocking latent item carried forward: legacy-timestamp normalization +
   mixed-format regression before any pre-fix database reuse (home: ticket 06).
 
+- **D26 — ticket 02 integrated (Gate B receipt).** Approved by Denton (chat,
+  2026-11-19: "great" + instruction to unlock the queue and dispatch 03/04,
+  which presupposes the merge; interpretation stated openly to Denton). main @
+  84b0169 merges `ticket/02-multiday` (f5495f5); pushed to origin. Record: tier
+  R1 assigned by Hermes (D23); review cycle r1–r5 (fresh reviewer each round):
+  r1 five reproduced blockers (incl. double-settlement) → repaired; r2 5/5
+  closed, fix-introduced manual/auto claim race → repaired (operation-lock
+  serialization); r3 implementation CLOSED, regression flaky → deterministic
+  rewrite; r4 silent-timeout false-pass → loud timeouts; r5 all false-pass
+  paths audited closed (8 wait sites), residual finding — non-daemon test
+  workers can hang process exit IF the engine deadlocks — classified by Hermes
+  as non-blocking improvement (no false verdict possible, no production
+  defect), home: next test-infrastructure touch. Effective verdict pair
+  PASS/PASS under that ruling; suite 77 tests exit 0 verified by builder,
+  coordinator and five fresh reviewers.
+
+- **D27 — queue unlocked (Denton, 2026-11-19: "unlock those linear tickets, and
+  delegate to the workers on the linux machine the run the same process").**
+  Releases D24's sequencing hold: BOS-03/BOS-04 → "Ready for Agent"; the Linux
+  runner owns queue pickup. The Linear write hold from the AutoX mirror issue
+  is released by this instruction (mirror risk accepted by Denton pending his
+  integration scope check); coordinator verifies mirror state after writes and
+  reports. O2 outlier gate resolved by Denton (2026-11-18: the 74,218-step day
+  was the TransLantau 50 — real data, legitimate outlier). O1 freshness gate
+  remains open pending the queryDevices probe; ticket 03 ships with
+  freshness-gated automatic MISS disabled until O1 lands. Tickets 03 and 04
+  dispatch in parallel to the Linux host; 04 requires the SEAL design gate
+  (live retrieval, cited) before build.
+
 ## Concept reconciliation (dated 2026-11-18; the concept revision must honour this)
 
 The 2025 notes are advisory/paste-through text with unsourced figures. Never carry as

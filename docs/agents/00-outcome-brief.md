@@ -81,16 +81,19 @@ The MVP acceptance will at minimum observe:
 - Ticket 01 merged to main @ 891349a (D25 receipt in 01-concepts-decisions.md);
   32 tests. Carried latent item: legacy-timestamp normalization +
   mixed-format regression before any pre-fix database reuse (home: ticket 06).
-- Ticket 02 (multiday consequences + recovery, fake chain port) at Gate B:
-  branch `ticket/02-multiday` @ f5495f5, 77 tests. Cycle record: r1 review
-  5 reproduced blockers → repaired; r2 5/5 closed but fix introduced claim race
-  → repaired (serialization); r3 implementation CLOSED, regression flaky →
-  deterministic rewrite; r4 silent-timeout false-pass → loud timeouts; r5 all
-  false-pass paths audited closed, remaining finding classified by Hermes as a
-  NON-BLOCKING improvement: regression worker threads are non-daemon, so a
-  future deadlocking engine would fail the test correctly but leave the pytest
-  process hanging at exit. No false verdict occurs; no production defect. Home:
-  next test-infrastructure touch (small daemon-thread/join-timeout fix).
+- Ticket 02 merged to main @ 84b0169 (D26 receipt in 01-concepts-decisions.md):
+  multiday consequences, durable scheduler with recovery, strict MCP
+  settlement/claim — 77 tests. Full cycle r1–r5 on record; residual
+  (non-daemon test workers, exit-hang under hypothetical deadlock)
+  classified non-blocking by coordinator, home: next test-infrastructure
+  touch.
+- Queue unlocked (D27, Denton 2026-11-19): BOS-01/BOS-02 → Done; BOS-03 /
+  BOS-04 → "Ready for Agent" and dispatched in parallel to the Linux host
+  (packet-driven coordinator dispatch; R2 tickets never get unattended queue
+  pickup). Ticket 03 uses the new synthetic format-faithful fixture
+  (tests/fixtures/coros/); real fixture stays in the orchestration workspace.
+  Ticket 04 dispatched under the SEAL design gate (live retrieval, cited in
+  its packet).
 - Denton's queue, parked pending his word: (a) AutoX mirror-issue cleanup
   authorization (ten Linear-created mirror issues in shared ABIG repo
   autoxrwa/autox-landing-page); (b) Linear integration scope check in the
