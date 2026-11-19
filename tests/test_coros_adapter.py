@@ -317,26 +317,45 @@ class DelayedAuthenticator:
 
 
 class NonSharingAdapter:
-    """Reference non-sharing implementation used to prove the regression splits."""
+    """Reference non-sharing implementation used to prove the regression splits.
 
-    def __init__(self, transport, credentials, authenticator) -> None:
-        from behaviour_os.coros_adapter import CorosRefreshFailure
+    It differs from the real adapter only in that it always refreshes instead of
+    sharing the one in-flight refresh, so the same concurrency scenario must
+    observe two refresh calls.
+    """
 
-        self.transport = transport
-        self.credentials = credentials
-        self.authenticator = authenticator
-        self.CorosRefreshFailure = CorosRefreshFailure
+    def __init__(self, transport, credentials, authenticator, clock) -> None:
+        from behaviour_os.coros_adapter import CorosAdapter
+
+        self._adapter = CorosAdapter(
+            transport=transport,
+            credentials=credentials,
+            authenticator=authenticator,
+            clock=clock,
+            sleep=lambda _seconds: None,
+        )
 
     def fetch_daily_observations(self, days: int = 7):
-        from behaviour_os.coros_adapter import CorosUnauthorized
+        adapter = self._adapter
 
-        credentials = self.credentials.load()
-        try:
-            return self.transport.fetch(credentials.access_token, days)
-        except CorosUnauthorized:
-            rotated = self.authenticator.refresh(credentials)
-            self.credentials.save(rotated)
-            return self.transport.fetch(rotated.access_token, days)
+        def always_refresh(generation_before):
+            with adapter._state_lock:
+                adapter._state = "REFRESHING"
+                adapter._reason = None
+                current = adapter.credentials.load()
+            try:
+                rotated = adapter.authenticator.refresh(current)
+            except Exception as exc:
+                adapter._set_disconnected("REFRESH_FAILED")
+                raise adapter._unavailable() from exc
+            adapter.credentials.save(rotated)
+            with adapter._state_lock:
+                adapter._refresh_generation += 1
+                adapter._state = "CONNECTED"
+                adapter._reason = None
+
+        adapter._refresh_credentials = always_refresh
+        return adapter.fetch_daily_observations(days=days)
 
 
 class _ThreadRunner:
@@ -451,8 +470,13 @@ def test_the_concurrency_scenario_splits_sharing_from_non_sharing():
         adapter.credentials = store
         return adapter
 
+    def naive_factory(transport, store, authenticator):
+        return NonSharingAdapter(
+            transport, store, authenticator, MutableClock(at(2026, 3, 15, 10, 0))
+        )
+
     _, sharing_auth, _, _, _ = _run_concurrent_refresh(factory)
-    _, naive_auth, _, _, _ = _run_concurrent_refresh(NonSharingAdapter)
+    _, naive_auth, _, _, _ = _run_concurrent_refresh(naive_factory)
 
     assert sharing_auth.refresh_calls == 1
     assert naive_auth.refresh_calls == 2
