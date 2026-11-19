@@ -44,6 +44,10 @@ def _balance(url: str, address: str) -> int:
     return int(rpc_call(url, "eth_getBalance", [address, "latest"]), 16)
 
 
+def _nonce(url: str, address: str) -> int:
+    return int(rpc_call(url, "eth_getTransactionCount", [address, "latest"]), 16)
+
+
 def _await_receipt(url: str, tx_hash: str, timeout: float = 10.0) -> dict:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -227,6 +231,77 @@ def test_replayed_settle_operation_key_returns_first_confirmation(port, chain_en
     assert replay["tx_hash"] == first["tx_hash"]
     assert port.pot_wei() == "100"
     assert port.accounting()["outstanding_claims_wei"] == "0"
+
+
+def test_in_flight_claim_replay_returns_the_same_transaction_without_sending_again(
+    port, chain_env
+):
+    url, _, _ = chain_env
+    payee = port.identity()["payee"]
+
+    _await_receipt(url, port.send_deposit(1, 100))
+    _await_receipt(url, port.send_deposit(2, 100))
+    settled1 = port.settle("settle:1", 1, "HIT")
+    settled2 = port.settle("settle:2", 2, "HIT")
+    assert settled1["state"] == "CONFIRMED"
+    assert settled2["state"] == "CONFIRMED"
+    assert port.accounting()["outstanding_claims_wei"] == "200"
+
+    claimer = ANVIL_ACCOUNTS[2][0]
+    nonce_before = _nonce(url, claimer)
+    balance_before = _balance(url, payee)
+    rpc_call(url, "evm_setAutomine", [False])
+    try:
+        first = port.claim("claim-op:in-flight", settled1["claim_id"], payee)
+        replay = port.claim("claim-op:in-flight", settled1["claim_id"], payee)
+        assert first["state"] == "UNCERTAIN"
+        assert first["reason"] == "NO_RECEIPT"
+        assert first["tx_hash"]
+        assert replay["state"] == "UNCERTAIN"
+        assert replay["tx_hash"] == first["tx_hash"], (
+            "replaying an unmined claim sent another transaction"
+        )
+    finally:
+        rpc_call(url, "evm_setAutomine", [True])
+    rpc_call(url, "evm_mine", [])
+
+    _await_receipt(url, first["tx_hash"])
+    assert _nonce(url, claimer) == nonce_before + 1
+    assert _balance(url, payee) - balance_before == 100
+    assert port.accounting()["outstanding_claims_wei"] == "100"
+
+    second = port.claim("claim-op:2", settled2["claim_id"], payee)
+    assert second["state"] == "CONFIRMED"
+    assert _balance(url, payee) - balance_before == 200
+    assert port.accounting()["outstanding_claims_wei"] == "0"
+
+
+def test_in_flight_settle_replay_returns_the_same_transaction_without_sending_again(
+    port, chain_env
+):
+    url, _, _ = chain_env
+    _await_receipt(url, port.send_deposit(1, 100))
+
+    settler = ANVIL_ACCOUNTS[1][0]
+    nonce_before = _nonce(url, settler)
+    rpc_call(url, "evm_setAutomine", [False])
+    try:
+        first = port.settle("settle:in-flight", 1, "HIT")
+        replay = port.settle("settle:in-flight", 1, "HIT")
+        assert first["state"] == "UNCERTAIN"
+        assert first["reason"] == "NO_RECEIPT"
+        assert first["tx_hash"]
+        assert replay["state"] == "UNCERTAIN"
+        assert replay["tx_hash"] == first["tx_hash"], (
+            "replaying an unmined settlement sent another transaction"
+        )
+    finally:
+        rpc_call(url, "evm_setAutomine", [True])
+    rpc_call(url, "evm_mine", [])
+
+    _await_receipt(url, first["tx_hash"])
+    assert _nonce(url, settler) == nonce_before + 1
+    assert port.accounting()["outstanding_claims_wei"] == "100"
 
 
 def test_settlement_verifies_vault_identity_before_sending(chain_env):
