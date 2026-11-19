@@ -242,18 +242,20 @@ class Engine:
             event_allocation_id = allocation_id
             state = "ELIGIBLE"
             reason = None
+            pot_at_reach = self._chain_pot_wei()
         else:
             event_id = f"reward:repeat:{iso_date(day)}"
             event_allocation_id = None
             state = "DISABLED"
             reason = REPEAT_MILESTONE_REASON
+            pot_at_reach = None
         conn.execute(
             "INSERT OR IGNORE INTO reward_events"
             " (event_id, allocation_id, local_date, rule_version, outcome,"
             "  streak_after, milestone_days, numerator, denominator,"
             "  pot_at_allocation_wei, amount_wei, state, reason, reward_id,"
             "  operation_key, claim_id, created_at, updated_at)"
-            " VALUES (?, ?, ?, ?, 'HIT', ?, ?, ?, ?, NULL, '0', ?, ?, NULL,"
+            " VALUES (?, ?, ?, ?, 'HIT', ?, ?, ?, ?, ?, '0', ?, ?, NULL,"
             "  NULL, NULL, ?, ?)",
             (
                 event_id,
@@ -264,6 +266,7 @@ class Engine:
                 milestone,
                 rule["numerator"],
                 rule["denominator"],
+                pot_at_reach,
                 state,
                 reason,
                 now,
@@ -279,16 +282,17 @@ class Engine:
             " ORDER BY local_date, event_id"
         ).fetchall()
         for event in events:
-            pending_settlement = conn.execute(
-                "SELECT 1 FROM chain_actions WHERE kind = 'SETTLE'"
-                " AND local_date < ? AND state != 'CONFIRMED' LIMIT 1",
-                (event["local_date"],),
-            ).fetchone()
-            if pending_settlement is not None:
-                continue
-            pot = int(self.chain.pot_wei())
-            amount = pot * int(event["numerator"]) // int(event["denominator"])
             now = utc_iso(self._now())
+            snapshot = event["pot_at_allocation_wei"]
+            if snapshot is None:
+                snapshot = self._chain_pot_wei()
+                conn.execute(
+                    "UPDATE reward_events SET pot_at_allocation_wei = ?"
+                    " WHERE event_id = ? AND pot_at_allocation_wei IS NULL",
+                    (snapshot, event["event_id"]),
+                )
+            pot = int(snapshot)
+            amount = pot * int(event["numerator"]) // int(event["denominator"])
             if amount <= 0:
                 conn.execute(
                     "UPDATE reward_events SET state = 'ZERO_ALLOCATION',"
@@ -296,6 +300,14 @@ class Engine:
                     " amount_wei = '0', updated_at = ? WHERE event_id = ?",
                     (str(pot), now, event["event_id"]),
                 )
+                continue
+
+            pending_settlement = conn.execute(
+                "SELECT 1 FROM chain_actions WHERE kind = 'SETTLE'"
+                " AND local_date < ? AND state != 'CONFIRMED' LIMIT 1",
+                (event["local_date"],),
+            ).fetchone()
+            if pending_settlement is not None:
                 continue
 
             allocation_id = event["allocation_id"]
@@ -345,6 +357,36 @@ class Engine:
         if not callable(reader):
             return None
         return str(reader())
+
+    def _reward_send_gate(self, conn, action_row, intent) -> str | None:
+        if self._reward_rule(conn) is None:
+            return "REWARD_RULE_UNCONFIGURED"
+        required = (
+            "allocation_id",
+            "reward_id",
+            "amount_wei",
+            "pot_at_allocation_wei",
+            "rule_version",
+        )
+        if any(intent.get(key) is None for key in required):
+            return "REWARD_INTENT_INVALID"
+        event = conn.execute(
+            "SELECT * FROM reward_events WHERE operation_key = ?",
+            (action_row["operation_key"],),
+        ).fetchone()
+        if event is None:
+            return "REWARD_INTENT_INVALID"
+        if (
+            str(event["reward_id"]) != str(intent["reward_id"])
+            or str(event["amount_wei"]) != str(intent["amount_wei"])
+            or (
+                event["pot_at_allocation_wei"] is not None
+                and str(event["pot_at_allocation_wei"])
+                != str(intent["pot_at_allocation_wei"])
+            )
+        ):
+            return "REWARD_INTENT_INVALID"
+        return None
 
     def _reward_rule_view(self, conn) -> dict[str, Any]:
         rule = self._reward_rule(conn)
@@ -1710,6 +1752,11 @@ class Engine:
                             "SELECT * FROM chain_actions WHERE operation_key = ?",
                             (row["operation_key"],),
                         ).fetchone()
+                        reward_gate = None
+                        if current is not None and current["kind"] == "REWARD":
+                            reward_gate = self._reward_send_gate(
+                                conn, current, json.loads(current["intent_json"])
+                            )
                     if current is None or current["state"] not in (
                         "QUEUED",
                         "SUBMITTED",
@@ -1726,12 +1773,22 @@ class Engine:
                             at=now,
                         )
                     elif current["kind"] == "REWARD":
-                        result = self.chain.allocate_reward(
-                            current["operation_key"],
-                            int(intent["reward_id"]),
-                            int(intent["amount_wei"]),
-                            at=now,
-                        )
+                        if reward_gate is not None:
+                            result = {
+                                "kind": "REWARD",
+                                "operation_key": current["operation_key"],
+                                "reward_id": intent.get("reward_id"),
+                                "amount_wei": str(intent.get("amount_wei", "0")),
+                                "state": "DISABLED",
+                                "reason": reward_gate,
+                            }
+                        else:
+                            result = self.chain.allocate_reward(
+                                current["operation_key"],
+                                int(intent["reward_id"]),
+                                int(intent["amount_wei"]),
+                                at=now,
+                            )
                     else:
                         result = self.chain.claim(
                             current["operation_key"],

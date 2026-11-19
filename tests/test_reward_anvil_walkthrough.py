@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import threading
+import time
+
 import pytest
 
 from behaviour_os.anvil_chain import (
@@ -54,6 +57,19 @@ def _set_chain_time(url: str, day: int, hour: int) -> None:
     rpc_call(url, "evm_setNextBlockTimestamp", [int(instant.timestamp())])
 
 
+def _await_receipt(url: str, tx_hash: str, timeout: float = 10.0) -> dict:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        receipt = rpc_call(url, "eth_getTransactionReceipt", [tx_hash])
+        if receipt is not None:
+            assert int(receipt["status"], 16) == 1, (
+                f"transaction {tx_hash} was mined but reverted"
+            )
+            return receipt
+        time.sleep(0.02)
+    pytest.fail(f"transaction {tx_hash} was not mined within {timeout:.1f}s")
+
+
 def _open_day(engine, port, url, clock, day: int, steps: int | None):
     clock.set(at(2030, 1, day, 10, 0))
     quote = engine.place_stake(local_date=_date(day - 1), request_id=f"quote-{day}")
@@ -61,6 +77,7 @@ def _open_day(engine, port, url, clock, day: int, steps: int | None):
     tx_hash = port.send_deposit(
         quote["round"]["nonce"], int(quote["quote_wei"])
     )
+    _await_receipt(url, tx_hash)
     confirmed = engine.place_stake(
         local_date=_date(day - 1),
         request_id=f"confirm-{day}",
@@ -152,3 +169,23 @@ def test_seven_day_reward_allocates_half_pot_and_claims_to_the_fixed_wallet(
     assert port.accounting()["unallocated_pot_wei"] == "5"
     assert port.accounting()["outstanding_claims_wei"] == "0"
     assert port.accounting()["balance_wei"] == "5"
+
+
+def test_walkthrough_awaits_the_deposit_receipt_before_asserting_funding(
+    engine_and_port,
+):
+    url, engine, port, clock = engine_and_port
+    rpc_call(url, "evm_setAutomine", [False])
+
+    def mine_after_delay() -> None:
+        time.sleep(0.2)
+        rpc_call(url, "evm_mine", [])
+
+    miner = threading.Thread(target=mine_after_delay)
+    miner.start()
+    try:
+        _open_day(engine, port, url, clock, 1, steps=0)
+    finally:
+        rpc_call(url, "evm_setAutomine", [True])
+        miner.join(timeout=10)
+    assert not miner.is_alive(), "delayed miner did not finish within 10s"

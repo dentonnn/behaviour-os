@@ -355,6 +355,56 @@ def test_reward_allocation_is_bounded_replay_safe_and_claimable(port, chain_env)
     assert port.accounting()["unallocated_pot_wei"] == "3"
 
 
+def test_reward_replay_under_a_second_operation_key_returns_the_first_result(
+    port, chain_env
+):
+    url, _, _ = chain_env
+    _await_receipt(url, port.send_deposit(1, 5))
+    settled = port.settle("settle:1", 1, "MISS")
+    assert settled["state"] == "CONFIRMED"
+    assert port.pot_wei() == "5"
+
+    first = port.allocate_reward("reward:first", 1, 2)
+    assert first["state"] == "CONFIRMED"
+    assert first["tx_hash"]
+
+    replay = port.allocate_reward("reward:second-key", 1, 2)
+    assert replay == first
+    assert replay["tx_hash"] == first["tx_hash"]
+    assert port.pot_wei() == "3"
+    assert port.accounting()["outstanding_claims_wei"] == "2"
+
+
+def test_in_flight_reward_replay_under_a_second_key_does_not_send_again(
+    port, chain_env
+):
+    url, _, _ = chain_env
+    _await_receipt(url, port.send_deposit(1, 5))
+    settled = port.settle("settle:1", 1, "MISS")
+    assert settled["state"] == "CONFIRMED"
+
+    settler = ANVIL_ACCOUNTS[1][0]
+    nonce_before = _nonce(url, settler)
+    rpc_call(url, "evm_setAutomine", [False])
+    try:
+        first = port.allocate_reward("reward:first", 1, 2)
+        replay = port.allocate_reward("reward:second-key", 1, 2)
+        assert first["state"] == "UNCERTAIN"
+        assert first["tx_hash"]
+        assert replay["state"] == "UNCERTAIN"
+        assert replay["tx_hash"] == first["tx_hash"], (
+            "replaying an unmined reward ID under another key sent another "
+            "transaction"
+        )
+    finally:
+        rpc_call(url, "evm_setAutomine", [True])
+    rpc_call(url, "evm_mine", [])
+
+    _await_receipt(url, first["tx_hash"])
+    assert _nonce(url, settler) == nonce_before + 1
+    assert port.pot_wei() == "3"
+
+
 def test_unsolicited_funds_are_surplus_not_entitlement(port):
     port.send_value(1_500)
 
@@ -362,3 +412,62 @@ def test_unsolicited_funds_are_surplus_not_entitlement(port):
     assert accounting["surplus_wei"] == "1500"
     assert accounting["unallocated_pot_wei"] == "0"
     assert accounting["outstanding_claims_wei"] == "0"
+
+
+def test_in_flight_settle_replay_under_a_second_key_does_not_send_again(
+    port, chain_env
+):
+    url, _, _ = chain_env
+    _await_receipt(url, port.send_deposit(1, 5))
+
+    settler = ANVIL_ACCOUNTS[1][0]
+    nonce_before = _nonce(url, settler)
+    rpc_call(url, "evm_setAutomine", [False])
+    try:
+        first = port.settle("settle:first", 1, "MISS")
+        replay = port.settle("settle:second-key", 1, "MISS")
+        assert first["state"] == "UNCERTAIN"
+        assert first["tx_hash"]
+        assert replay["state"] == "UNCERTAIN"
+        assert replay["tx_hash"] == first["tx_hash"], (
+            "replaying an unmined round nonce under another key sent another "
+            "transaction"
+        )
+    finally:
+        rpc_call(url, "evm_setAutomine", [True])
+    rpc_call(url, "evm_mine", [])
+
+    _await_receipt(url, first["tx_hash"])
+    assert _nonce(url, settler) == nonce_before + 1
+    assert port.pot_wei() == "5"
+
+
+def test_in_flight_claim_replay_under_a_second_key_does_not_send_again(
+    port, chain_env
+):
+    url, _, _ = chain_env
+    payee = port.identity()["payee"]
+    _await_receipt(url, port.send_deposit(1, 5))
+    settled = port.settle("settle:1", 1, "HIT")
+    assert settled["state"] == "CONFIRMED"
+
+    claimer = ANVIL_ACCOUNTS[2][0]
+    nonce_before = _nonce(url, claimer)
+    rpc_call(url, "evm_setAutomine", [False])
+    try:
+        first = port.claim("claim:first", settled["claim_id"], payee)
+        replay = port.claim("claim:second-key", settled["claim_id"], payee)
+        assert first["state"] == "UNCERTAIN"
+        assert first["tx_hash"]
+        assert replay["state"] == "UNCERTAIN"
+        assert replay["tx_hash"] == first["tx_hash"], (
+            "replaying an unmined claim ID under another key sent another "
+            "transaction"
+        )
+    finally:
+        rpc_call(url, "evm_setAutomine", [True])
+    rpc_call(url, "evm_mine", [])
+
+    _await_receipt(url, first["tx_hash"])
+    assert _nonce(url, claimer) == nonce_before + 1
+    assert port.accounting()["outstanding_claims_wei"] == "0"

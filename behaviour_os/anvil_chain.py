@@ -337,6 +337,11 @@ class AnvilChainPort:
         guarded = self._replay_guard(operation_key)
         if guarded is not None:
             return guarded
+        guarded = self._logical_replay_guard(
+            "SETTLE", "round_nonce", round_nonce, operation_key, include_final=False
+        )
+        if guarded is not None:
+            return guarded
         reason = self._identity_mismatch()
         if reason is not None:
             result.update({"state": "FAILED", "reason": reason})
@@ -388,6 +393,11 @@ class AnvilChainPort:
             "payee": payee,
         }
         guarded = self._replay_guard(operation_key)
+        if guarded is not None:
+            return guarded
+        guarded = self._logical_replay_guard(
+            "CLAIM", "claim_id", claim_id, operation_key, include_final=False
+        )
         if guarded is not None:
             return guarded
         if to_checksum_address(payee) != self._payee:
@@ -442,6 +452,11 @@ class AnvilChainPort:
             "amount_wei": str(amount_wei),
         }
         guarded = self._replay_guard(operation_key)
+        if guarded is not None:
+            return guarded
+        guarded = self._logical_replay_guard(
+            "REWARD", "reward_id", reward_id, operation_key, include_final=True
+        )
         if guarded is not None:
             return guarded
         reason = self._identity_mismatch()
@@ -646,6 +661,27 @@ class AnvilChainPort:
         if existing.get("state") in _IN_FLIGHT_STATES:
             return self._reconcile_in_flight(existing)
         return dict(existing)
+
+    def _logical_replay_guard(
+        self,
+        kind: str,
+        field: str,
+        value: Any,
+        operation_key: str,
+        *,
+        include_final: bool,
+    ) -> dict[str, Any] | None:
+        """Return the first action for a logical ID, whatever key carried it."""
+        for key, action in self._actions.items():
+            if key == operation_key or action.get("kind") != kind:
+                continue
+            if str(action.get(field)) != str(value):
+                continue
+            if action.get("state") in _IN_FLIGHT_STATES:
+                return self._reconcile_in_flight(action)
+            if include_final:
+                return dict(action)
+        return None
 
     def _reconcile_in_flight(self, action: dict[str, Any]) -> dict[str, Any]:
         tx_hash = action.get("tx_hash")
