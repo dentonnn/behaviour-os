@@ -78,16 +78,27 @@ The MVP acceptance will at minimum observe:
 
 ## Open items
 
-- Denton's review of concept revision v1 (02-concept-revision-v1.md).
-- Spike results recorded (03-spike-results-20261118.md): COROS MCP PARTIAL —
-  one-time OAuth login pending; escrow skeleton VALIDATED on local anvil, real
-  Base Sepolia blocked on settler funding.
-- Operator steps, in order: (1) COROS login — in the spike directory run
-  `opencode mcp auth coros`, complete the browser login; (2) at build time, fund
-  a dedicated throwaway settler key with Base Sepolia ETH; (3) Telegram bot token
-  when nudges are wired.
-- After the COROS login: capture the live queryDailyHealthData fixture, then
-  dispatch the Stage-2 spec through the Codex lead (spec decision points: void
-  semantics, pull-payments, multi-round escrow, MCP token lifecycle).
-- Contract work is R2 (D8): SEAL + secure-contract procedures at design; mainnet
-  reserved.
+- Ticket 01 merged to main @ 891349a (D25 receipt in 01-concepts-decisions.md);
+  32 tests. Carried latent item: legacy-timestamp normalization +
+  mixed-format regression before any pre-fix database reuse (home: ticket 06).
+- Ticket 02 (multiday consequences + recovery, fake chain port) at Gate B:
+  branch `ticket/02-multiday` @ f5495f5, 77 tests. Cycle record: r1 review
+  5 reproduced blockers → repaired; r2 5/5 closed but fix introduced claim race
+  → repaired (serialization); r3 implementation CLOSED, regression flaky →
+  deterministic rewrite; r4 silent-timeout false-pass → loud timeouts; r5 all
+  false-pass paths audited closed, remaining finding classified by Hermes as a
+  NON-BLOCKING improvement: regression worker threads are non-daemon, so a
+  future deadlocking engine would fail the test correctly but leave the pytest
+  process hanging at exit. No false verdict occurs; no production defect. Home:
+  next test-infrastructure touch (small daemon-thread/join-timeout fix).
+- Denton's queue, parked pending his word: (a) AutoX mirror-issue cleanup
+  authorization (ten Linear-created mirror issues in shared ABIG repo
+  autoxrwa/autox-landing-page); (b) Linear integration scope check in the
+  workspace web UI (stop BOS issues mirroring into the AutoX repo). All Linear
+  writes for this project are held until (b) settles. Queued updates on
+  release of the hold: BOS-01 → Done (merged), BOS-02 → In Review.
+- Operator steps (later, not blocking): fund throwaway settler key on Base
+  Sepolia at ticket 07 build time; Telegram bot token when ticket 08 wires
+  nudges.
+- Contract work is R2 (D8): SEAL + secure-contract procedures at design
+  (ticket 04 gate); mainnet reserved to Denton.
