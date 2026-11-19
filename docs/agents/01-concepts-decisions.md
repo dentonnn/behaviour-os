@@ -189,6 +189,17 @@ delivered for Denton's review (`02-concept-revision-v1.md`).
   the Linux runner (or an explicitly confirmed interim host) owns pickup, so the
   Windows 22:00 crew cannot grab the queue by accident.
 
+- **D25 — ticket 01 integrated (Gate B receipt).** Merge approved by Denton (chat,
+  2026-11-18: "merge"). main @ 891349a merges `ticket/01-manual-daily-loop`
+  (e142146); pushed to origin and verified by readback. Record: tier R1 assigned by
+  Hermes (D23); verdict pair PASS/PASS from the fresh round-2 reviewer (lenses
+  L1+L3 over repair delta e672ec9..e142146; round-1 review L1+L3+spec-compliance
+  base); suite `pytest -q` = 32 passed, exit 0 — verified independently by
+  builder, coordinator, and both fresh reviewers; destination main + private
+  remote `dentonnn/behaviour-os`, authorized by Denton (D24 + explicit merge word).
+  Non-blocking latent item carried forward: legacy-timestamp normalization +
+  mixed-format regression before any pre-fix database reuse (home: ticket 06).
+
 ## Concept reconciliation (dated 2026-11-18; the concept revision must honour this)
 
 The 2025 notes are advisory/paste-through text with unsourced figures. Never carry as
