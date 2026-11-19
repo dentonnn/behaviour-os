@@ -24,6 +24,7 @@ COMPACT_DATE = re.compile(r"^\d{8}$")
 STEPS_FIELD = re.compile(r"(?m)(?:^|\|)\s*Steps\s*:\s*([^|\n]*)")
 STEPS_VALUE = re.compile(r"^(?:\d+|\d{1,3}(?:,\d{3})+)$")
 DRIFT_MARKERS = re.compile(r"(?im)^\s*(?:\{|\[|Date\s*:|Step Count\s*:)")
+OBSERVED_RESPONSE_HEADER = re.compile(r"(?m)^\s*Daily Health Data\b")
 
 
 @dataclass(frozen=True)
@@ -71,10 +72,19 @@ def _parse_raw_date(raw: str) -> date | None:
 
 
 def _steps_from_block(block: str) -> tuple[int | None, str | None]:
-    match = STEPS_FIELD.search(block)
-    if match is None:
+    values = [match.group(1).strip() for match in STEPS_FIELD.finditer(block)]
+    if not values:
         return None, "MISSING_STEPS"
-    value = match.group(1).strip()
+    if len(values) > 1:
+        normalized: set[int] = set()
+        for value in values:
+            if not STEPS_VALUE.match(value):
+                return None, "CONFLICTING_STEPS"
+            normalized.add(int(value.replace(",", "")))
+        if len(normalized) > 1:
+            return None, "CONFLICTING_STEPS"
+        return normalized.pop(), None
+    value = values[0]
     if not STEPS_VALUE.match(value):
         return None, "INVALID_STEPS"
     return int(value.replace(",", "")), None
@@ -113,7 +123,17 @@ def parse_daily_health(text: str, *, days: int, window_end: date) -> ParseResult
     if current_raw is not None:
         blocks.append((current_raw, "\n".join(current_lines)))
 
-    if not blocks and text.strip() and DRIFT_MARKERS.search(text):
+    if not blocks and text.strip():
+        if (
+            DRIFT_MARKERS.search(text) is None
+            and OBSERVED_RESPONSE_HEADER.search(text) is not None
+        ):
+            pass
+        else:
+            raise CorosSchemaDrift(
+                "COROS response does not match the observed prose day-block format"
+            )
+    if blocks and not any(STEPS_FIELD.search(block) for _, block in blocks):
         raise CorosSchemaDrift(
             "COROS response does not match the observed prose day-block format"
         )

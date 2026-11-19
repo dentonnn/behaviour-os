@@ -112,6 +112,7 @@ class CorosAdapter:
         self._state = "CONNECTED"
         self._reason: str | None = None
         self._refresh_generation = 0
+        self._disconnect_generation = 0
         self._last_successful_fetch_at = None
 
     def connection_status(self) -> dict:
@@ -149,6 +150,7 @@ class CorosAdapter:
         with self._state_lock:
             self._state = "DISCONNECTED"
             self._reason = reason
+            self._disconnect_generation += 1
 
     def _refresh_credentials(self, generation_before: int) -> None:
         with self._refresh_lock:
@@ -171,7 +173,7 @@ class CorosAdapter:
                 self._state = "CONNECTED"
                 self._reason = None
 
-    def _fetch_once(self, days: int) -> str:
+    def _fetch_once(self, days: int, read_state: dict[str, bool]) -> str:
         with self._state_lock:
             if self._state == "DISCONNECTED":
                 raise self._unavailable()
@@ -182,6 +184,10 @@ class CorosAdapter:
         except CorosUnauthorized:
             pass
 
+        if read_state["refreshed"]:
+            self._set_disconnected("REAUTH_REQUIRED")
+            raise self._unavailable() from None
+        read_state["refreshed"] = True
         self._refresh_credentials(generation)
         rotated = self.credentials.load()
         try:
@@ -190,22 +196,26 @@ class CorosAdapter:
             self._set_disconnected("REAUTH_REQUIRED")
             raise self._unavailable() from None
 
-    def _read(self, days: int, window_end):
+    def _read(self, days: int):
         last_reason: str | None = None
+        read_state = {"refreshed": False}
         for attempt in range(self.max_read_attempts):
             try:
-                text = self._fetch_once(days)
+                text = self._fetch_once(days, read_state)
             except CorosUnavailable:
                 raise
             except CorosTransportError as exc:
                 last_reason = exc.reason
             else:
+                received_at = self.clock.now()
                 try:
-                    return parse_daily_health(
-                        text, days=days, window_end=window_end
+                    parsed = parse_daily_health(
+                        text, days=days, window_end=local_date_of(received_at)
                     )
                 except CorosSchemaDrift:
                     last_reason = "PARSE_FAILURE"
+                else:
+                    return parsed, received_at
             if attempt + 1 < self.max_read_attempts:
                 self.sleep(0.05 * (attempt + 1))
 
@@ -215,26 +225,36 @@ class CorosAdapter:
         raise self._unavailable()
 
     def fetch_daily_observations(self, days: int = 7) -> list[ObservationInput]:
-        now = self.clock.now()
-        window_end = local_date_of(now)
-        parsed = self._read(days, window_end)
+        with self._state_lock:
+            disconnect_generation = self._disconnect_generation
+        parsed, received_at = self._read(days)
+        with self._state_lock:
+            if (
+                self._state == "DISCONNECTED"
+                or self._disconnect_generation != disconnect_generation
+            ):
+                raced_disconnection = True
+            else:
+                raced_disconnection = False
+                self._state = "CONNECTED"
+                self._reason = None
+                self._last_successful_fetch_at = received_at
+        if raced_disconnection:
+            raise self._unavailable()
+
         observations = [
             ObservationInput(
                 source="COROS",
                 local_date=day.local_date,
                 steps=day.steps,
-                received_at=now,
+                received_at=received_at,
                 validation_status="VALID",
                 source_timestamp=day.source_timestamp,
                 fixture_version=PARSER_VERSION,
-                external_id=f"coros:{iso_date(day.local_date)}:{utc_iso(now)}",
+                external_id=f"coros:{iso_date(day.local_date)}:{utc_iso(received_at)}",
                 freshness=FRESHNESS_UNVERIFIED,
             )
             for day in parsed.observations
         ]
         self.last_parse = parsed
-        with self._state_lock:
-            self._state = "CONNECTED"
-            self._reason = None
-            self._last_successful_fetch_at = now
         return observations
