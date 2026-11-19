@@ -685,34 +685,38 @@ class Engine:
             self._record_request(conn, request_id, "check_in", payload, response)
             return response
 
-    def _adapter_connectivity(self) -> dict[str, Any]:
+    def _current_connectivity(self) -> dict[str, Any]:
         reader = getattr(self.coros, "connection_status", None)
         if callable(reader):
             return dict(reader())
-        now = utc_iso(self._now())
         return {
             "state": "CONNECTED",
             "reason": None,
-            "last_fetch_at": now,
-            "last_successful_fetch_at": now,
+            "last_fetch_at": None,
+            "last_successful_fetch_at": None,
             "reconnect": None,
         }
 
+    def _success_connectivity(self) -> dict[str, Any]:
+        connectivity = self._current_connectivity()
+        now = utc_iso(self._now())
+        connectivity["state"] = "CONNECTED"
+        connectivity["reason"] = None
+        connectivity["reconnect"] = None
+        connectivity["last_fetch_at"] = now
+        if connectivity.get("last_successful_fetch_at") is None:
+            connectivity["last_successful_fetch_at"] = now
+        return connectivity
+
     def check(self, refresh: bool = False) -> dict[str, Any]:
         today = self._today()
-        connectivity: dict[str, Any] = {
-            "state": "CONNECTED",
-            "last_fetch_at": None,
-            "last_successful_fetch_at": None,
-            "reason": None,
-            "reconnect": None,
-        }
+        connectivity: dict[str, Any] = self._current_connectivity()
         fetched: list[ObservationInput] = []
         if refresh:
             try:
                 fetched = list(self.coros.fetch_daily_observations(days=7))
             except CorosUnavailable as exc:
-                previous = self._adapter_connectivity()
+                previous = self._current_connectivity()
                 connectivity = {
                     "state": exc.state,
                     "reason": exc.reason or str(exc),
@@ -724,7 +728,7 @@ class Engine:
                     or previous.get("reconnect"),
                 }
             else:
-                connectivity = self._adapter_connectivity()
+                connectivity = self._success_connectivity()
 
         with self.repo.transaction() as conn:
             if self._latest_config(conn) is None:

@@ -195,6 +195,26 @@ def test_check_surfaces_disconnected_state_and_never_invents_zero(tmp_path):
     assert result["connectivity"]["last_successful_fetch_at"] is None
 
 
+def test_check_without_refresh_still_reports_the_disconnected_state(tmp_path):
+    clock = MutableClock(at(2026, 3, 15, 10, 0))
+    engine, _ = _adapter_engine(
+        tmp_path,
+        clock,
+        AlwaysUnauthorizedTransport(),
+        RecordingAuthenticator(fail=True),
+    )
+    engine.set_target(target=10_000, base_stake_wei=100, request_id="setup")
+    assert (
+        engine.check(refresh=True)["connectivity"]["state"] == "DISCONNECTED"
+    )
+
+    passive = engine.check()
+
+    assert passive["connectivity"]["state"] == "DISCONNECTED"
+    assert passive["connectivity"]["reason"] == "REFRESH_FAILED"
+    assert passive["steps"] is None
+
+
 def test_reconnect_resumes_reads_and_old_observations_keep_their_freshness(tmp_path):
     clock = MutableClock(at(2026, 3, 15, 10, 0))
     transport = RotatingTransport()
