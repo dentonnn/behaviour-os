@@ -158,6 +158,15 @@ class AnvilRpcError(RuntimeError):
     pass
 
 
+class PreSendIdentityStop(AnvilRpcError):
+    """A send was refused before broadcast because identity did not verify."""
+
+    def __init__(self, state: str, reason: str) -> None:
+        super().__init__(reason)
+        self.state = state
+        self.reason = reason
+
+
 class JsonRpc:
     def __init__(self, url: str, timeout: float = 10.0) -> None:
         self.url = url
@@ -428,6 +437,7 @@ class AnvilChainPort:
                     before_broadcast=lambda signed: self._remember(
                         self._signed_record(result, signed, "SUBMITTED")
                     ),
+                    expected_chain_id=result.get("chain_id"),
                 )
             except AnvilRpcError as exc:
                 return self._remember(self._send_failure_with_submission(result, exc))
@@ -493,6 +503,7 @@ class AnvilChainPort:
                     before_broadcast=lambda signed: self._remember(
                         self._signed_record(result, signed, "SUBMITTED")
                     ),
+                    expected_chain_id=result.get("chain_id"),
                 )
             except AnvilRpcError as exc:
                 return self._remember(self._send_failure_with_submission(result, exc))
@@ -569,6 +580,7 @@ class AnvilChainPort:
                     before_broadcast=lambda signed: self._remember(
                         self._signed_record(result, signed, "SUBMITTED")
                     ),
+                    expected_chain_id=result.get("chain_id"),
                 )
             except AnvilRpcError as exc:
                 return self._remember(self._send_failure_with_submission(result, exc))
@@ -720,7 +732,15 @@ class AnvilChainPort:
         nonce: int | None = None,
         gas_price: int | None = None,
         before_broadcast: Callable[[dict[str, Any]], None] | None = None,
+        expected_chain_id: int | str | None = None,
     ) -> dict[str, Any]:
+        # Clause 6 extended to sends: every broadcast (first send, replacement,
+        # identical rebroadcast, retry) is positively identity-verified before
+        # the transaction is signed or submitted. Failure is a typed stop.
+        problem = self._pre_send_identity_problem(expected_chain_id)
+        if problem is not None:
+            state, reason, _detail = problem
+            raise PreSendIdentityStop(state, reason)
         account = Account.from_key(private_key)
         chain_id = _hex_value(self.rpc.call("eth_chainId"))
         if nonce is None:
@@ -841,6 +861,12 @@ class AnvilChainPort:
         self, result: dict[str, Any], exc: Exception
     ) -> dict[str, Any]:
         updated = dict(result)
+        if isinstance(exc, PreSendIdentityStop):
+            # Refused before broadcast: keep the frozen stored chain ID and
+            # surface the typed identity stop instead of an uncertain send.
+            updated.update({"state": exc.state, "reason": exc.reason})
+            updated.pop("recovery", None)
+            return updated
         reason = self._classify_send_error(exc)
         updated["detail"] = str(exc)
         if reason in ("BROADCAST_UNCERTAIN", "NONCE_CONSUMED"):
@@ -1042,6 +1068,34 @@ class AnvilChainPort:
             result["claim_amount_wei"] = str(amount)
             result["pot_wei"] = str(self._view("unallocatedPot"))
         return result
+
+    def _pre_send_identity_problem(
+        self, expected_chain_id: int | str | None = None
+    ) -> tuple[str, str, str | None] | None:
+        """Positive identity gate for every broadcast, including recovery sends.
+
+        The stored chain ID is part of the frozen intent: it is compared with
+        the vault's immutable chainId() and the live chain, and it is never
+        rewritten. An unavailable vault identity is a typed stop, not a
+        pass-by-omission.
+        """
+        try:
+            current_chain = _hex_value(self.rpc.call("eth_chainId"))
+        except AnvilRpcError:
+            return ("UNCERTAIN", "RPC_UNAVAILABLE", None)
+        vault_chain = self._vault_chain_id()
+        if vault_chain is None:
+            return ("UNCERTAIN", "IDENTITY_UNAVAILABLE", None)
+        if vault_chain != current_chain:
+            return ("MISMATCH", "WRONG_CHAIN_ID", None)
+        if expected_chain_id is not None:
+            try:
+                stored_chain = int(expected_chain_id)
+            except (TypeError, ValueError):
+                return ("MISMATCH", "WRONG_CHAIN_ID", None)
+            if stored_chain != vault_chain:
+                return ("MISMATCH", "WRONG_CHAIN_ID", None)
+        return None
 
     def _chain_identity_problem(
         self, result: dict[str, Any]
@@ -1414,11 +1468,16 @@ class AnvilChainPort:
         self, action: dict[str, Any], submission: dict[str, Any], state: str
     ) -> dict[str, Any]:
         updated = dict(action)
+        stored_chain = updated.get("chain_id")
         old_tx = updated.get("tx_hash")
         superseded = updated.setdefault("superseded_tx_hashes", [])
         if old_tx and old_tx not in superseded:
             superseded.append(old_tx)
         updated.update(self._submission_fields(submission))
+        if stored_chain is not None:
+            # The stored chain ID is part of the frozen intent; no send or
+            # replacement path may rewrite it.
+            updated["chain_id"] = stored_chain
         updated.update({"state": state, "reason": None, "resubmit_ready": False})
         updated.pop("recovery", None)
         updated.pop("detail", None)
@@ -1455,6 +1514,7 @@ class AnvilChainPort:
                 before_broadcast=lambda signed: self._remember(
                     self._replacement_record(action, signed, "SUBMITTED")
                 ),
+                expected_chain_id=action.get("chain_id"),
             )
         except AnvilRpcError as exc:
             submission = getattr(exc, "submission", None)
@@ -1511,9 +1571,13 @@ class AnvilChainPort:
                 else None
             ),
             before_broadcast=verify,
+            expected_chain_id=action.get("chain_id"),
         )
         updated = dict(action)
+        stored_chain = updated.get("chain_id")
         updated.update(self._submission_fields(submission))
+        if stored_chain is not None:
+            updated["chain_id"] = stored_chain
         updated.update({"state": "PENDING", "reason": None})
         updated.pop("recovery", None)
         self._remember(updated)
