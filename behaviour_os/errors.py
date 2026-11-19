@@ -12,3 +12,12 @@ class DomainError(Exception):
 
 class CorosUnavailable(Exception):
     """The fake or real COROS boundary could not return a usable read."""
+
+
+class OperationalBlocker(Exception):
+    """A host-level failure that must stop operation without a replacement ledger."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message

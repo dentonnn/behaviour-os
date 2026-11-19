@@ -5,6 +5,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from behaviour_os.engine import Engine
+from behaviour_os.ports import FakeChainPort
 
 HKT = ZoneInfo("Asia/Hong_Kong")
 
@@ -35,11 +36,6 @@ class FakeCorosPort:
         return list(self.readings)
 
 
-class FakeChainPort:
-    def funding_coverage(self, local_date: str) -> str:
-        return "UNFUNDED"
-
-
 class FakeNotifierPort:
     def send(self, message: str) -> None:
         return None
@@ -49,11 +45,17 @@ def at(year: int, month: int, day: int, hour: int = 0, minute: int = 0) -> datet
     return datetime(year, month, day, hour, minute, tzinfo=HKT)
 
 
-def make_engine(tmp_path: Path, clock: MutableClock, coros: FakeCorosPort | None = None) -> Engine:
+def make_engine(
+    tmp_path: Path,
+    clock: MutableClock,
+    coros: FakeCorosPort | None = None,
+    chain=None,
+    notifier=None,
+) -> Engine:
     return Engine(
         db_path=tmp_path / "behaviour.sqlite3",
         clock=clock,
         coros=coros or FakeCorosPort(),
-        chain=FakeChainPort(),
-        notifier=FakeNotifierPort(),
+        chain=chain or FakeChainPort(),
+        notifier=notifier or FakeNotifierPort(),
     )

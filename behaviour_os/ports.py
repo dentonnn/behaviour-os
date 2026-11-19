@@ -7,7 +7,12 @@ from typing import Any
 
 from behaviour_os.errors import CorosUnavailable
 from behaviour_os.models import ObservationInput
-from behaviour_os.timeutil import HKT, UTC, parse_date
+from behaviour_os.timeutil import HKT, UTC, parse_date, utc_iso
+
+DEFAULT_WALLET = "0xDenton0000000000000000000000000000000001"
+DEFAULT_VAULT = "0xFake0Vau1t0000000000000000000000000000001"
+DEFAULT_SETTLER = "0xFake0Sett1er000000000000000000000000001"
+FAKE_CHAIN_ID = "31337"
 
 
 class SystemClock:
@@ -72,6 +77,253 @@ class StaticChainPort:
 
     def funding_coverage(self, local_date: str) -> str:
         return self.state
+
+
+class FakeChainPort:
+    """Local fake of the vault/chain boundary. It proves typed command handling,
+    never real transaction execution: no RPC, signing, Solidity or funding."""
+
+    _CONFIRMED_STATES = ("CONFIRMED",)
+
+    def __init__(
+        self,
+        path: Path | str | None = None,
+        wallet: str = DEFAULT_WALLET,
+        vault: str = DEFAULT_VAULT,
+        settler: str = DEFAULT_SETTLER,
+    ) -> None:
+        self.path = Path(path) if path is not None else None
+        self._default_identity = {
+            "chain_id": FAKE_CHAIN_ID,
+            "vault": vault,
+            "depositor": wallet,
+            "payee": wallet,
+            "settler": settler,
+        }
+        self._state = self._load()
+
+    def _default_state(self) -> dict[str, Any]:
+        return {
+            "identity": dict(self._default_identity),
+            "deposits": {},
+            "actions": {},
+            "claims": {},
+            "pot_wei": "0",
+            "settlement_mode": "confirmed",
+            "claim_mode": "confirmed",
+        }
+
+    def _load(self) -> dict[str, Any]:
+        state = self._default_state()
+        if self.path is not None and self.path.exists():
+            try:
+                loaded = json.loads(self.path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                loaded = {}
+            if isinstance(loaded, dict):
+                state.update(loaded)
+        return state
+
+    def _save(self) -> None:
+        if self.path is not None:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            self.path.write_text(json.dumps(self._state, sort_keys=True), encoding="utf-8")
+
+    def _reload(self) -> None:
+        if self.path is not None:
+            self._state = self._load()
+
+    def identity(self) -> dict[str, str]:
+        self._reload()
+        return dict(self._state["identity"])
+
+    def funding_coverage(self, local_date: str) -> str:
+        return "UNFUNDED"
+
+    def prepare_deposit(
+        self, round_nonce: int, amount_wei: int, depositor: str
+    ) -> dict[str, Any]:
+        identity = self.identity()
+        return {
+            "kind": "UNSIGNED_DEPOSIT",
+            "signed": False,
+            "chain_id": identity["chain_id"],
+            "from": depositor,
+            "to": identity["vault"],
+            "round_nonce": round_nonce,
+            "value_wei": str(amount_wei),
+            "data": f"deposit({round_nonce})",
+        }
+
+    def record_deposit(
+        self,
+        nonce: int,
+        amount_wei: int,
+        tx_hash: str,
+        state: str = "CONFIRMED",
+        at: datetime | None = None,
+    ) -> None:
+        """Test/external-wallet simulation; the engine never calls this."""
+        self._reload()
+        self._state["deposits"][str(nonce)] = {
+            "round_nonce": int(nonce),
+            "amount_wei": str(amount_wei),
+            "tx_hash": tx_hash,
+            "state": state,
+            "at": utc_iso(at) if at is not None else None,
+        }
+        self._save()
+
+    def observe_deposit(self, round_nonce: int) -> dict[str, Any]:
+        self._reload()
+        record = self._state["deposits"].get(str(round_nonce))
+        if record is None:
+            return {"state": "MISSING", "round_nonce": int(round_nonce)}
+        return dict(record)
+
+    def set_mode(self, settlement: str | None = None, claim: str | None = None) -> None:
+        self._reload()
+        if settlement is not None:
+            self._state["settlement_mode"] = settlement
+        if claim is not None:
+            self._state["claim_mode"] = claim
+        self._save()
+
+    def _prior_settlement(self, round_nonce: int) -> dict[str, Any] | None:
+        for action in self._state["actions"].values():
+            if (
+                action.get("kind") == "SETTLE"
+                and int(action.get("round_nonce", -1)) == int(round_nonce)
+                and action.get("state") == "CONFIRMED"
+            ):
+                return action
+        return None
+
+    def settle(
+        self,
+        operation_key: str,
+        round_nonce: int,
+        outcome: str,
+        at: datetime | None = None,
+    ) -> dict[str, Any]:
+        self._reload()
+        existing = self._state["actions"].get(operation_key)
+        if existing is not None and existing.get("state") in self._CONFIRMED_STATES:
+            return dict(existing)
+        if existing is not None and existing.get("state") == "MISMATCH":
+            return dict(existing)
+
+        prior = self._prior_settlement(round_nonce)
+        if prior is not None:
+            if prior["outcome"] != outcome:
+                result = {
+                    "kind": "SETTLE",
+                    "operation_key": operation_key,
+                    "round_nonce": int(round_nonce),
+                    "outcome": outcome,
+                    "state": "MISMATCH",
+                    "reason": "CHAIN_OUTCOME_CONFLICT",
+                    "chain_outcome": prior["outcome"],
+                }
+                self._state["actions"][operation_key] = result
+                self._save()
+                return dict(result)
+
+        mode = self._state.get("settlement_mode", "confirmed")
+        deposit = self._state["deposits"].get(str(round_nonce))
+        amount = int(deposit["amount_wei"]) if deposit is not None else 0
+        result: dict[str, Any] = {
+            "kind": "SETTLE",
+            "operation_key": operation_key,
+            "round_nonce": int(round_nonce),
+            "outcome": outcome,
+            "tx_hash": f"0xsettle{round_nonce}",
+        }
+        if mode == "failed":
+            result.update({"state": "FAILED", "reason": "REVERTED"})
+        elif mode == "uncertain":
+            result.update({"state": "UNCERTAIN", "reason": "NO_RECEIPT"})
+        elif mode == "submitted":
+            result.update({"state": "SUBMITTED", "reason": "AWAITING_CONFIRMATION"})
+        else:
+            result.update(
+                {
+                    "state": "CONFIRMED",
+                    "confirmed_at": utc_iso(at) if at is not None else None,
+                }
+            )
+            if outcome in ("HIT", "VOID"):
+                claim_id = f"claim:{round_nonce}:refund"
+                self._state["claims"][claim_id] = {
+                    "claim_id": claim_id,
+                    "round_nonce": int(round_nonce),
+                    "payee": self._state["identity"]["payee"],
+                    "amount_wei": str(amount),
+                    "state": "OUTSTANDING",
+                }
+                result["claim_id"] = claim_id
+                result["claim_amount_wei"] = str(amount)
+            elif outcome == "MISS":
+                pot = int(self._state.get("pot_wei", "0")) + amount
+                self._state["pot_wei"] = str(pot)
+                result["pot_wei"] = str(pot)
+        self._state["actions"][operation_key] = result
+        self._save()
+        return dict(result)
+
+    def claim(
+        self,
+        operation_key: str,
+        claim_id: str,
+        payee: str,
+        at: datetime | None = None,
+    ) -> dict[str, Any]:
+        self._reload()
+        existing = self._state["actions"].get(operation_key)
+        if existing is not None and existing.get("state") in self._CONFIRMED_STATES:
+            return dict(existing)
+
+        claim = self._state["claims"].get(claim_id)
+        result: dict[str, Any] = {
+            "kind": "CLAIM",
+            "operation_key": operation_key,
+            "claim_id": claim_id,
+            "payee": payee,
+        }
+        if claim is None:
+            result.update({"state": "FAILED", "reason": "UNKNOWN_CLAIM"})
+        elif claim["payee"] != payee:
+            result.update({"state": "FAILED", "reason": "WRONG_PAYEE"})
+        else:
+            mode = self._state.get("claim_mode", "confirmed")
+            result["amount_wei"] = claim["amount_wei"]
+            result["tx_hash"] = f"0xclaim{claim['round_nonce']}"
+            if mode == "failed":
+                result.update({"state": "FAILED", "reason": "TRANSFER_REVERTED"})
+            elif mode == "uncertain":
+                result.update({"state": "UNCERTAIN", "reason": "NO_RECEIPT"})
+            else:
+                result.update(
+                    {
+                        "state": "CONFIRMED",
+                        "confirmed_at": utc_iso(at) if at is not None else None,
+                    }
+                )
+                claim["state"] = "CONFIRMED"
+        self._state["actions"][operation_key] = result
+        self._save()
+        return dict(result)
+
+    def action_status(self, operation_key: str) -> dict[str, Any]:
+        self._reload()
+        action = self._state["actions"].get(operation_key)
+        if action is None:
+            return {"state": "MISSING", "operation_key": operation_key}
+        return dict(action)
+
+    def pot_wei(self) -> str:
+        self._reload()
+        return str(self._state.get("pot_wei", "0"))
 
 
 class NullNotifier:
