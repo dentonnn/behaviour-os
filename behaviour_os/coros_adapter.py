@@ -145,11 +145,14 @@ class CorosAdapter:
                 return
             self.credentials.save(rotated)
             with self._state_lock:
-                if self._disconnect_generation != disconnect_generation:
-                    return
-                self._refresh_generation += 1
-                self._state = "CONNECTED"
-                self._reason = None
+                wrote = self._write_state(
+                    "CONNECTED",
+                    None,
+                    disconnect_generation=disconnect_generation,
+                    explicit_reconnect=True,
+                )
+                if wrote:
+                    self._refresh_generation += 1
 
     def _unavailable(self) -> CorosUnavailable:
         with self._state_lock:
@@ -174,10 +177,15 @@ class CorosAdapter:
         reason: str | None,
         *,
         disconnect_generation: int | None = None,
+        explicit_reconnect: bool = False,
     ) -> bool:
-        """Write a non-terminal state unless a disconnection is authoritative."""
+        """Write a non-terminal state unless a disconnection is authoritative.
+
+        Only an explicit operator reconnect may clear DISCONNECTED; every other
+        caller must still defer to the authoritative disconnection state.
+        """
         with self._state_lock:
-            if self._state == "DISCONNECTED":
+            if self._state == "DISCONNECTED" and not explicit_reconnect:
                 return False
             if (
                 disconnect_generation is not None
