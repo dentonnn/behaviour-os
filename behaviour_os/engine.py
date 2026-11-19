@@ -1246,6 +1246,8 @@ class Engine:
                 status = self.chain.action_status(action["operation_key"])
                 if status.get("state", "MISSING") == "MISSING":
                     continue
+                if status.get("state") == action["state"]:
+                    continue
                 self._apply_action_result(conn, action, status, now)
                 reconciled.append(
                     {
