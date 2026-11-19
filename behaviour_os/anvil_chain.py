@@ -310,6 +310,9 @@ class AnvilChainPort:
             "round_nonce": round_nonce,
             "outcome": outcome,
         }
+        existing = self._actions.get(operation_key)
+        if existing is not None and existing.get("state") == "CONFIRMED":
+            return dict(existing)
         reason = self._identity_mismatch()
         if reason is not None:
             result.update({"state": "FAILED", "reason": reason})
@@ -372,6 +375,9 @@ class AnvilChainPort:
             "claim_id": claim_id,
             "payee": payee,
         }
+        existing = self._actions.get(operation_key)
+        if existing is not None and existing.get("state") == "CONFIRMED":
+            return dict(existing)
         if to_checksum_address(payee) != self._payee:
             result.update({"state": "FAILED", "reason": "WRONG_PAYEE"})
             return self._remember(result)

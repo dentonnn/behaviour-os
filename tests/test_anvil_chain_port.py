@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import time
+
 import pytest
 
 from behaviour_os.anvil_chain import (
@@ -42,6 +44,19 @@ def _balance(url: str, address: str) -> int:
     return int(rpc_call(url, "eth_getBalance", [address, "latest"]), 16)
 
 
+def _await_receipt(url: str, tx_hash: str, timeout: float = 10.0) -> dict:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        receipt = rpc_call(url, "eth_getTransactionReceipt", [tx_hash])
+        if receipt is not None:
+            assert int(receipt["status"], 16) == 1, (
+                f"transaction {tx_hash} was mined but reverted"
+            )
+            return receipt
+        time.sleep(0.02)
+    pytest.fail(f"transaction {tx_hash} was not mined within {timeout:.1f}s")
+
+
 def test_identity_reports_deployed_chain_vault_and_fixed_parties(port, chain_env):
     url, _, _ = chain_env
     identity = port.identity()
@@ -55,7 +70,8 @@ def test_identity_reports_deployed_chain_vault_and_fixed_parties(port, chain_env
     assert code not in ("0x", "0x0")
 
 
-def test_prepare_and_observe_deposit_confirms_exact_principal(port):
+def test_prepare_and_observe_deposit_confirms_exact_principal(port, chain_env):
+    url, _, _ = chain_env
     intent = port.prepare_deposit(1, 1_234_567_890_123_456_789, port.identity()["depositor"])
 
     assert intent["kind"] == "UNSIGNED_DEPOSIT"
@@ -65,6 +81,7 @@ def test_prepare_and_observe_deposit_confirms_exact_principal(port):
     assert intent["data"].startswith("0x")
 
     tx_hash = port.send_deposit(1, 1_234_567_890_123_456_789)
+    _await_receipt(url, tx_hash)
     observed = port.observe_deposit(1)
 
     assert observed["state"] == "CONFIRMED"
@@ -162,6 +179,54 @@ def test_claim_moves_exact_wei_to_the_fixed_payee_and_repeats_are_empty(
     assert repeated["state"] == "FAILED"
     assert repeated["reason"] == "NO_OUTSTANDING_CLAIM"
     assert _balance(url, payee) - before == 1_000_000_000_000_000_003
+
+
+def test_replayed_claim_operation_key_returns_first_confirmation_and_keeps_round_isolation(
+    port, chain_env
+):
+    url, _, _ = chain_env
+    payee = port.identity()["payee"]
+
+    deposit1 = port.send_deposit(1, 100)
+    _await_receipt(url, deposit1)
+    deposit2 = port.send_deposit(2, 100)
+    _await_receipt(url, deposit2)
+
+    settled1 = port.settle("settle:1", 1, "HIT")
+    settled2 = port.settle("settle:2", 2, "HIT")
+    assert settled1["state"] == "CONFIRMED"
+    assert settled2["state"] == "CONFIRMED"
+    assert port.accounting()["outstanding_claims_wei"] == "200"
+
+    before = _balance(url, payee)
+    first = port.claim("claim-op:1", settled1["claim_id"], payee)
+    replay = port.claim("claim-op:1", settled1["claim_id"], payee)
+
+    assert first["state"] == "CONFIRMED"
+    assert replay == first
+    assert replay["tx_hash"] == first["tx_hash"]
+    assert _balance(url, payee) - before == 100
+    assert port.accounting()["outstanding_claims_wei"] == "100"
+
+    second = port.claim("claim-op:2", settled2["claim_id"], payee)
+    assert second["state"] == "CONFIRMED"
+    assert _balance(url, payee) - before == 200
+    assert port.accounting()["outstanding_claims_wei"] == "0"
+
+
+def test_replayed_settle_operation_key_returns_first_confirmation(port, chain_env):
+    url, _, _ = chain_env
+    deposit = port.send_deposit(1, 100)
+    _await_receipt(url, deposit)
+
+    first = port.settle("settle:1", 1, "MISS")
+    replay = port.settle("settle:1", 1, "MISS")
+
+    assert first["state"] == "CONFIRMED"
+    assert replay == first
+    assert replay["tx_hash"] == first["tx_hash"]
+    assert port.pot_wei() == "100"
+    assert port.accounting()["outstanding_claims_wei"] == "0"
 
 
 def test_settlement_verifies_vault_identity_before_sending(chain_env):
