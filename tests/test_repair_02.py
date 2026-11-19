@@ -103,7 +103,9 @@ def test_delayed_automatic_failure_cannot_overwrite_a_confirmed_manual_claim(tmp
 
     errors: list[tuple[str, BaseException]] = []
     manual: dict = {}
-    manual_done = threading.Event()
+    progress = threading.Condition()
+    state = {"manual_finished": False, "manual_serialized": False}
+    manual_thread_ref: list[threading.Thread | None] = [None]
 
     def run_auto() -> None:
         try:
@@ -117,19 +119,37 @@ def test_delayed_automatic_failure_cannot_overwrite_a_confirmed_manual_claim(tmp
         except BaseException as exc:  # noqa: BLE001 - surfaced in the assertion
             errors.append(("manual", exc))
         finally:
-            manual_done.set()
+            with progress:
+                state["manual_finished"] = True
+                progress.notify_all()
+
+    original_lock_for = engine._lock_for
+
+    def tracking_lock_for(key):
+        if threading.current_thread() is manual_thread_ref[0]:
+            with progress:
+                state["manual_serialized"] = True
+                progress.notify_all()
+        return original_lock_for(key)
+
+    engine._lock_for = tracking_lock_for
 
     auto_thread = threading.Thread(target=run_auto)
     auto_thread.start()
     assert chain.failure_ready.wait(5), "automatic claim never reached its port failure"
-    lock = engine._lock_for(operation_key)
     manual_thread = threading.Thread(target=run_manual)
+    manual_thread_ref[0] = manual_thread
     manual_thread.start()
-    if not lock.locked():
-        assert manual_done.wait(5), "manual claim never completed"
+    with progress:
+        assert progress.wait_for(
+            lambda: state["manual_finished"] or state["manual_serialized"],
+            timeout=10,
+        ), "manual claim neither completed nor reached the operation lock"
     chain.release_failure.set()
     auto_thread.join(10)
     manual_thread.join(10)
+    assert not auto_thread.is_alive()
+    assert not manual_thread.is_alive()
 
     with engine.repo.transaction() as conn:
         action = conn.execute(
