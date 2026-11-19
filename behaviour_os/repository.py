@@ -5,6 +5,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
 
+from behaviour_os.errors import OperationalBlocker
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS config_versions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -67,6 +69,58 @@ CREATE TABLE IF NOT EXISTS request_log (
     response_json TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS rounds (
+    round_nonce INTEGER PRIMARY KEY,
+    local_date TEXT NOT NULL UNIQUE,
+    expected_amount_wei TEXT NOT NULL,
+    depositor TEXT NOT NULL,
+    payee TEXT NOT NULL,
+    vault TEXT NOT NULL,
+    chain_id TEXT NOT NULL,
+    funding_state TEXT NOT NULL,
+    deposited_amount_wei TEXT,
+    funded_at TEXT,
+    tx_hash TEXT,
+    reconciliation_json TEXT
+);
+
+CREATE TABLE IF NOT EXISTS chain_actions (
+    operation_key TEXT PRIMARY KEY,
+    local_date TEXT,
+    round_nonce INTEGER,
+    kind TEXT NOT NULL,
+    intent_json TEXT NOT NULL,
+    state TEXT NOT NULL,
+    tx_hash TEXT,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    receipt_json TEXT,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS claims (
+    claim_id TEXT PRIMARY KEY,
+    local_date TEXT,
+    round_nonce INTEGER,
+    payee TEXT NOT NULL,
+    amount_wei TEXT NOT NULL,
+    state TEXT NOT NULL,
+    operation_key TEXT,
+    tx_hash TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS scheduled_jobs (
+    job_key TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    local_date TEXT NOT NULL,
+    due_at TEXT NOT NULL,
+    state TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    payload_json TEXT,
+    updated_at TEXT NOT NULL
+);
 """
 
 
@@ -83,20 +137,39 @@ class SQLiteRepository:
         return conn
 
     def ensure_schema(self) -> None:
-        conn = self._connect()
+        try:
+            conn = self._connect()
+        except sqlite3.Error as exc:
+            raise OperationalBlocker(
+                "DATABASE_FAILURE", f"cannot open the ledger database: {exc}"
+            ) from exc
         try:
             conn.executescript(SCHEMA)
             conn.commit()
+        except sqlite3.Error as exc:
+            raise OperationalBlocker(
+                "DATABASE_FAILURE", f"cannot initialize the ledger schema: {exc}"
+            ) from exc
         finally:
             conn.close()
 
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:
-        conn = self._connect()
+        try:
+            conn = self._connect()
+        except sqlite3.Error as exc:
+            raise OperationalBlocker(
+                "DATABASE_FAILURE", f"cannot open the ledger database: {exc}"
+            ) from exc
         try:
             conn.execute("BEGIN IMMEDIATE")
             yield conn
             conn.commit()
+        except sqlite3.Error as exc:
+            conn.rollback()
+            raise OperationalBlocker(
+                "DATABASE_FAILURE", f"ledger transaction failed: {exc}"
+            ) from exc
         except Exception:
             conn.rollback()
             raise

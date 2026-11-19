@@ -8,13 +8,13 @@ from mcp.server.mcpserver import MCPServer
 from pydantic import Field
 
 from behaviour_os.engine import Engine
-from behaviour_os.errors import DomainError
+from behaviour_os.errors import DomainError, OperationalBlocker
 from behaviour_os.ports import (
     EmptyCorosPort,
+    FakeChainPort,
     FileClock,
     FileCorosPort,
     NullNotifier,
-    StaticChainPort,
     SystemClock,
 )
 
@@ -30,7 +30,7 @@ def build_server(engine: Engine) -> MCPServer:
     def guarded(action):
         try:
             return action()
-        except DomainError as exc:
+        except (DomainError, OperationalBlocker) as exc:
             return {
                 "ok": False,
                 "error": {"code": exc.code, "message": exc.message},
@@ -103,11 +103,14 @@ def build_engine_from_environment() -> Engine:
     coros_path = os.environ.get("BOS_COROS_FIXTURE")
     coros = FileCorosPort(coros_path) if coros_path else EmptyCorosPort()
 
+    chain_path = os.environ.get("BOS_CHAIN_STATE")
+    chain = FakeChainPort(path=chain_path) if chain_path else FakeChainPort()
+
     return Engine(
         db_path=db_path,
         clock=clock,
         coros=coros,
-        chain=StaticChainPort(),
+        chain=chain,
         notifier=NullNotifier(),
     )
 
