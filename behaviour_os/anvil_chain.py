@@ -734,14 +734,17 @@ class AnvilChainPort:
                 problem="UNCERTAIN",
                 reason="RPC_UNAVAILABLE",
             )
-        state, reason, chain_id = core.decide_send_identity(
-            core.SendIdentityEvidence(
-                live_chain_id=live_chain,
-                vault_chain_id=vault_chain,
-                expected_chain_id=expected_chain_id,
+        decision = core.decide_action(
+            core.ActionEvidence(
+                send_identity=core.SendIdentityEvidence(
+                    live_chain_id=live_chain,
+                    vault_chain_id=vault_chain,
+                    expected_chain_id=expected_chain_id,
+                )
             )
         )
-        if state == "OK":
+        chain_id = (decision.payload or {}).get("chain_id")
+        if decision.kind == "OK":
             return BoundIdentity(
                 chain_id=chain_id,
                 live_chain_id=live_chain,
@@ -750,8 +753,8 @@ class AnvilChainPort:
         return BoundIdentity(
             live_chain_id=live_chain,
             vault_chain_id=vault_chain,
-            problem=state,
-            reason=reason,
+            problem=decision.kind,
+            reason=decision.reason,
         )
 
     def _identity_mismatch(self) -> str | None:
@@ -1744,11 +1747,31 @@ class AnvilChainPort:
         self._remember(updated)
         return updated
 
+    def _confirmed_identity_drift(
+        self, action: dict[str, Any]
+    ) -> dict[str, Any] | None:
+        """Surface a later identity drift beside a preserved confirmation."""
+        identity = self.bound_identity_snapshot()
+        if identity.problem != "MISMATCH":
+            return None
+        incoming = dict(action)
+        incoming.update(
+            {
+                "state": core.MISMATCH_STATE,
+                "reason": "WRONG_CHAIN_ID",
+                "observed_chain_id": identity.live_chain_id,
+            }
+        )
+        return self._remember(incoming)
+
     def _verify_confirmed(self, action: dict[str, Any]) -> dict[str, Any]:
         block_number = action.get("block_number")
         block_hash = action.get("block_hash")
         if block_number is None or block_hash is None:
             return dict(action)
+        drift = self._confirmed_identity_drift(action)
+        if drift is not None:
+            return drift
         try:
             canonical = self.rpc.call(
                 "eth_getBlockByNumber", [hex(int(block_number)), False]
