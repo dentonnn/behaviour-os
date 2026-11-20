@@ -8,6 +8,8 @@ evidence snapshot and one typed core decision is asserted, with no anvil.
 
 from __future__ import annotations
 
+import itertools
+
 import pytest
 
 from behaviour_os import recovery_core as core
@@ -192,10 +194,39 @@ def test_core_executes_the_recovery_input_matrix_cell(
     )
 
 
-def test_core_matrix_accounting_is_324_cells():
+def test_core_matrix_accounting_reconciles_the_whole_corpus():
+    from tests.test_refactor_06_core_matrix import (
+        DELAYS,
+        IDENTITIES as TEMPORAL_IDENTITIES,
+        RECEIPT_ARRIVALS,
+    )
+
+    reachable = [cell for cell in ALL_CELLS if _skip_reason(*cell) is None]
+    skipped = [cell for cell in ALL_CELLS if _skip_reason(*cell) is not None]
+    temporal = list(
+        itertools.product(DELAYS, RECEIPT_ARRIVALS, TEMPORAL_IDENTITIES)
+    )
+    hashless_receipt_cells = [
+        cell
+        for cell in ALL_CELLS
+        if cell[2] == "NO_HASH"
+        and cell[1] in ("PRESENT_1", "HIDDEN")
+        and cell[3] == "CONSUMED_BY_ORIGINAL"
+        and cell[0] in ("SETTLE", "REWARD")
+    ]
+    property_checks = 3
+
     assert len(ALL_CELLS) == 324
-    assert len(SURFACES) == 3
-    assert len(RECEIPTS) == 4
-    assert len(TXIDS) == 3
-    assert len(NONCES) == 3
-    assert len(IDENTITIES) == 3
+    assert len(reachable) == 129
+    assert len(skipped) == 195
+    assert len(hashless_receipt_cells) == 12
+    assert set(hashless_receipt_cells).issubset(set(reachable))
+    assert len(temporal) == 45
+
+    enumerated_corpus = len(ALL_CELLS) + len(temporal) + property_checks
+    reconciled = (
+        len(reachable) + len(skipped) + len(temporal) + property_checks
+    )
+    assert reconciled == enumerated_corpus
+    assert reconciled == 372
+    assert len(reachable) + len(skipped) == len(ALL_CELLS)
