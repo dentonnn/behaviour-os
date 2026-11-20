@@ -7,6 +7,8 @@ receipt can be read, and it is never automatically rebroadcast.
 
 from __future__ import annotations
 
+import time
+
 import pytest
 
 from behaviour_os import recovery_core as core
@@ -35,7 +37,7 @@ def test_horizon_expires_during_a_receipt_rpc_outage(monkeypatch):
 def test_horizon_before_the_deadline_keeps_the_record_pending(monkeypatch):
     port = static_port()
     port.reorg_recovery_horizon = 1000.0
-    pending = reorg_pending_record(pending_since=1.0)
+    pending = reorg_pending_record(pending_since=time.time())
     port._remember(pending)
 
     def outage(action):

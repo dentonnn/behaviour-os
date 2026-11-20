@@ -110,6 +110,7 @@ class ReceiptEvidence:
     confirmations: int | None = None
     canonical: bool | None = None
     error: str | None = None
+    summary: Mapping[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -212,7 +213,7 @@ def _with_coherent_identity(
             ]
             merged["tx_hash"] = receipt_hash
     for marker in _CLEAR_MARKERS:
-        if merged.get("state") in REORG_STATES or merged.get("state") == CONFIRMED:
+        if merged.get("state") == CONFIRMED:
             merged.pop(marker, None)
     return merged
 
@@ -336,6 +337,8 @@ def decide_confirmation(evidence: ConfirmationEvidence) -> ActionDecision:
         "confirmations": int(evidence.required_confirmations),
         "tx_hash": receipt.tx_hash,
     }
+    if receipt.summary is not None:
+        mutation["receipt"] = dict(receipt.summary)
     return ActionDecision(
         CONFIRM,
         None,
@@ -376,7 +379,11 @@ def _stale_reorg_generation(
     invalidated_number = incoming.get("invalidated_block_number")
     existing_number = existing.get("block_number")
     if invalidated_number is not None and existing_number is not None:
-        return int(invalidated_number) < int(existing_number)
+        if int(invalidated_number) < int(existing_number):
+            return True
+        if int(invalidated_number) == int(existing_number):
+            return _norm(invalidated) != _norm(existing_hash)
+        return False
     return _norm(invalidated) != _norm(existing_hash)
 
 
@@ -420,8 +427,21 @@ def _merge_remine(
     for key in _BLOCK_FIELDS:
         if key in coherent and coherent[key] is not None:
             merged[key] = coherent[key]
-    if coherent.get("tx_hash") is not None:
-        merged["tx_hash"] = coherent["tx_hash"]
+    if coherent.get("receipt") is None and coherent.get("tx_hash") is not None:
+        incoming_tx = coherent["tx_hash"]
+        old_active = str(merged.get("tx_hash") or "")
+        if _norm(incoming_tx) != _norm(old_active):
+            superseded = [
+                str(value)
+                for value in merged.get("superseded_tx_hashes") or []
+                if value
+            ]
+            if old_active and old_active not in superseded:
+                superseded.append(old_active)
+            merged["superseded_tx_hashes"] = [
+                value for value in superseded if _norm(value) != _norm(incoming_tx)
+            ]
+            merged["tx_hash"] = incoming_tx
     merged.update({"state": CONFIRMED, "reason": None})
     return _with_coherent_identity(merged, adopt_tx_hash=True)
 
@@ -478,6 +498,15 @@ def decide_write(
                 existing, incoming
             ):
                 return WriteDecision("APPLY", _merge_remine(existing, incoming))
+        reorg_aware = bool(
+            incoming.get("reorg_receipt")
+            or incoming.get("invalidated_block_hash")
+            or incoming.get("_reorg_restore")
+        )
+        if reorg_aware:
+            # A reorg-aware typed stop (identity/mismatch/event) replaces the
+            # pending record while preserving the payload.
+            return WriteDecision("APPLY", dict(incoming))
         # A delayed timeout / uncertain / failed result never downgrades a
         # preserved reorg payload.
         return WriteDecision(NOOP, dict(existing))
@@ -624,8 +653,9 @@ def decide_reorg(evidence: ReorgEvidence) -> ActionDecision:
                 REORG_PENDING, REORG_PENDING_STATE, _reorg_pending_record(effective)
             )
         # Identity stops, event failures and mismatches are typed and never a
-        # blind CONFIRMED.
-        mutation = dict(confirmation.mutation or {})
+        # blind CONFIRMED. The preserved payload stays for inspection.
+        mutation = dict(evidence.stored)
+        mutation.update(confirmation.mutation or {})
         mutation.update(
             {
                 "invalidated_block_hash": evidence.invalidated_block_hash,
@@ -681,6 +711,7 @@ class InFlightEvidence:
     tx_in_flight: bool = False
     now: float = 0.0
     replacement_after: float = 30.0
+    effect_reconstructable: bool = False
 
 
 def decide_in_flight(evidence: InFlightEvidence) -> ActionDecision:
@@ -700,7 +731,10 @@ def decide_in_flight(evidence: InFlightEvidence) -> ActionDecision:
 
     if not _identity_set(stored):
         # Clause 8: a hashless record cannot have been broadcast. Reconcile by
-        # event/identity; otherwise the intent is retryable, never stuck.
+        # event/identity where an effect exists; otherwise the intent is
+        # retryable, never stuck.
+        if evidence.effect_reconstructable:
+            return ActionDecision(RECONCILE, "NO_RECEIPT", dict(stored))
         if stored.get("resubmit_ready") or stored.get("reason") == "REORG_ROLLBACK":
             return ActionDecision(REPLACE_FRESH_NONCE, None, dict(stored))
         return ActionDecision(FAILED, "NO_SUBMISSION_EVIDENCE", dict(stored))
@@ -765,3 +799,126 @@ def decide_send_identity(
         if stored != int(evidence.vault_chain_id):
             return "MISMATCH", "WRONG_CHAIN_ID", None
     return "OK", None, int(evidence.vault_chain_id)
+
+
+# ---------------------------------------------------------------------------
+# The single action-state entry point.
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ActionEvidence:
+    """The complete snapshot for one action-state decision."""
+
+    stored: Mapping[str, Any] = field(default_factory=dict)
+    receipt: ReceiptEvidence | None = None
+    receipt_check_failed: bool = False
+    required_confirmations: int = 1
+    identity_problem: str | None = None
+    identity_detail: str | None = None
+    event_problem: str | None = None
+    event_outcome: str | None = None
+    event_detail: str | None = None
+    invalidated_block_hash: str | None = None
+    invalidated_block_number: int | None = None
+    now: float = 0.0
+    horizon_seconds: float | None = None
+    pending_since: float | None = None
+    latest_nonce: int | None = None
+    stored_nonce: int | None = None
+    tx_in_flight: bool = False
+    decision_receipt: ReceiptEvidence | None = None
+    decision_nonce: int | None = None
+    decision_nonce_available: bool = True
+    replacement_after: float = 30.0
+    effect_reconstructable: bool = False
+
+
+def decide_action(evidence: ActionEvidence) -> ActionDecision:
+    """One entry point for every action-state decision.
+
+    This is the dispatcher the callers (and the matrix) use: the evidence
+    snapshot is complete, so no caller interprets it.
+    """
+    stored = evidence.stored
+    state = stored.get("state")
+
+    if state in (REORG_REVERTED_STATE, REORG_LOST_STATE):
+        return ActionDecision(NOOP, None, dict(stored))
+
+    if state in REORG_STATES or evidence.invalidated_block_hash:
+        return decide_reorg(
+            ReorgEvidence(
+                stored=stored,
+                receipt=evidence.receipt,
+                receipt_check_failed=evidence.receipt_check_failed,
+                required_confirmations=evidence.required_confirmations,
+                identity_problem=evidence.identity_problem,
+                identity_detail=evidence.identity_detail,
+                event_problem=evidence.event_problem,
+                event_outcome=evidence.event_outcome,
+                event_detail=evidence.event_detail,
+                invalidated_block_hash=evidence.invalidated_block_hash,
+                invalidated_block_number=evidence.invalidated_block_number,
+                now=evidence.now,
+                horizon_seconds=evidence.horizon_seconds,
+                pending_since=evidence.pending_since,
+            )
+        )
+
+    if state == CONFIRMED:
+        if evidence.receipt is not None and evidence.receipt.present:
+            return decide_reorg(
+                ReorgEvidence(
+                    stored=stored,
+                    receipt=evidence.receipt,
+                    receipt_check_failed=evidence.receipt_check_failed,
+                    required_confirmations=evidence.required_confirmations,
+                    identity_problem=evidence.identity_problem,
+                    identity_detail=evidence.identity_detail,
+                    event_problem=evidence.event_problem,
+                    event_outcome=evidence.event_outcome,
+                    event_detail=evidence.event_detail,
+                    invalidated_block_hash=evidence.invalidated_block_hash,
+                    invalidated_block_number=evidence.invalidated_block_number,
+                    now=evidence.now,
+                    horizon_seconds=evidence.horizon_seconds,
+                    pending_since=evidence.pending_since,
+                )
+            )
+        return ActionDecision(NOOP, None, dict(stored))
+
+    if state not in IN_FLIGHT_STATES:
+        return ActionDecision(NOOP, None, dict(stored))
+
+    if evidence.receipt is not None and evidence.receipt.present:
+        return decide_confirmation(
+            ConfirmationEvidence(
+                kind=str(stored.get("kind")),
+                stored=stored,
+                receipt=evidence.receipt,
+                required_confirmations=evidence.required_confirmations,
+                identity_problem=evidence.identity_problem,
+                identity_detail=evidence.identity_detail,
+                event_problem=evidence.event_problem,
+                event_outcome=evidence.event_outcome,
+                event_detail=evidence.event_detail,
+            )
+        )
+
+    return decide_in_flight(
+        InFlightEvidence(
+            stored=stored,
+            receipt=evidence.receipt,
+            receipt_check_failed=evidence.receipt_check_failed,
+            decision_receipt=evidence.decision_receipt,
+            decision_nonce=evidence.decision_nonce,
+            decision_nonce_available=evidence.decision_nonce_available,
+            latest_nonce=evidence.latest_nonce,
+            stored_nonce=evidence.stored_nonce,
+            tx_in_flight=evidence.tx_in_flight,
+            now=evidence.now,
+            replacement_after=evidence.replacement_after,
+            effect_reconstructable=evidence.effect_reconstructable,
+        )
+    )

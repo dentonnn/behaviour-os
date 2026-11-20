@@ -17,6 +17,7 @@ from tests.refactor_06_support import (
     confirmed_settle_record,
     reorg_pending_record,
     static_port,
+    StaticRecoveryRpc,
 )
 
 
@@ -96,6 +97,7 @@ def test_lost_operator_stop_is_not_erased_by_a_later_receipt():
 
 def test_restoring_a_superseded_original_has_one_coherent_identity():
     port = static_port()
+    port.rpc = StaticRecoveryRpc(canonical_hash=NEW_BLOCK_HASH)
     preserved = confirmed_settle_record(
         tx_hash=REPLACEMENT_TX,
         block_number=10,

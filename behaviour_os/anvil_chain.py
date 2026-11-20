@@ -16,6 +16,8 @@ from eth_abi import encode as abi_encode
 from eth_account import Account
 from eth_utils import keccak, to_checksum_address
 
+from behaviour_os import recovery_core as core
+
 ANVIL_CHAIN_ID = 31337
 DEFAULT_RPC = "http://127.0.0.1:8545"
 
@@ -59,10 +61,10 @@ _VIEW_SIGNATURES = {
 _ROUND_TYPE = "(uint256,uint256,uint256,address,uint8,bool,bool)"
 _OUTCOME_CODES = {"HIT": 1, "MISS": 2, "VOID": 3}
 _OUTCOME_NAMES = {1: "HIT", 2: "MISS", 3: "VOID"}
-_IN_FLIGHT_STATES = ("PENDING", "UNCERTAIN", "SUBMITTED")
-_REORG_PENDING = "REORG_PENDING"
-_REORG_REVERTED = "REORG_REVERTED"
-_REORG_LOST = "REORG_LOST"
+_IN_FLIGHT_STATES = core.IN_FLIGHT_STATES
+_REORG_PENDING = core.REORG_PENDING_STATE
+_REORG_REVERTED = core.REORG_REVERTED_STATE
+_REORG_LOST = core.REORG_LOST_STATE
 _LOGICAL_ID_FIELDS = {
     "SETTLE": "round_nonce",
     "CLAIM": "claim_id",
@@ -1154,118 +1156,174 @@ class AnvilChainPort:
     def _finalize(
         self, result: dict[str, Any], receipt: dict[str, Any]
     ) -> dict[str, Any]:
+        """Confirm only through the decision core's full canonical checks."""
         updated = dict(result)
         updated["receipt"] = self._receipt_summary(receipt)
-        updated["block_number"] = int(receipt["blockNumber"], 16)
-        updated["block_hash"] = receipt["blockHash"]
-        if _hex_value(receipt["status"]) != 1:
-            reason = (
-                "TRANSFER_REVERTED"
-                if updated.get("kind") == "CLAIM"
-                else "REVERTED"
+        block_number = int(receipt["blockNumber"], 16)
+        block_hash = receipt["blockHash"]
+        updated["block_number"] = block_number
+        updated["block_hash"] = block_hash
+        kind = updated.get("kind")
+        tx_hash = str(receipt.get("transactionHash") or updated.get("tx_hash") or "")
+        depth_safe = self._confirmation_depth_safe(block_number)
+
+        def decide(
+            receipt_evidence: core.ReceiptEvidence,
+            *,
+            identity_problem: str | None = None,
+            identity_detail: str | None = None,
+            event_problem: str | None = None,
+            event_outcome: str | None = None,
+            event_detail: str | None = None,
+        ) -> core.ActionDecision:
+            decision = core.decide_confirmation(
+                core.ConfirmationEvidence(
+                    kind=str(kind),
+                    stored=updated,
+                    receipt=receipt_evidence,
+                    required_confirmations=self.confirmations,
+                    identity_problem=identity_problem,
+                    identity_detail=identity_detail,
+                    event_problem=event_problem,
+                    event_outcome=event_outcome,
+                    event_detail=event_detail,
+                )
             )
-            updated.update(
-                {
-                    "state": "FAILED",
-                    "reason": reason,
-                    "confirmations": self._confirmation_depth(
-                        updated["block_number"]
-                    ),
-                }
+            updated.update(decision.mutation or {})
+            return decision
+
+        if _hex_value(receipt["status"]) != 1:
+            decide(
+                core.ReceiptEvidence(
+                    present=True,
+                    tx_hash=tx_hash,
+                    status=0,
+                    block_number=block_number,
+                    block_hash=block_hash,
+                    confirmations=depth_safe,
+                )
             )
             return updated
+
         problem = self._chain_identity_problem(updated)
         if problem is not None:
             state, reason, detail = problem
-            updated.update(
-                {
-                    "state": state,
-                    "reason": reason,
-                    "confirmations": self._confirmation_depth_safe(
-                        updated["block_number"]
-                    ),
-                }
+            decide(
+                core.ReceiptEvidence(
+                    present=True,
+                    tx_hash=tx_hash,
+                    status=1,
+                    block_number=block_number,
+                    block_hash=block_hash,
+                    confirmations=depth_safe,
+                    canonical=None,
+                ),
+                identity_problem=("MISMATCH" if state == "MISMATCH" else reason),
+                identity_detail=detail,
             )
-            if detail is not None:
-                updated["detail"] = detail
             return updated
+
         try:
             mismatch = self._verify_expected_event(updated, receipt)
         except AnvilRpcError as exc:
-            updated.update(
-                {
-                    "state": "UNCERTAIN",
-                    "reason": "RPC_UNAVAILABLE",
-                    "detail": str(exc),
-                }
+            decide(
+                core.ReceiptEvidence(
+                    present=True,
+                    tx_hash=tx_hash,
+                    status=1,
+                    block_number=block_number,
+                    block_hash=block_hash,
+                    confirmations=depth_safe,
+                    canonical=None,
+                ),
+                event_problem="RPC_UNAVAILABLE",
+                event_detail=str(exc),
             )
+            updated["detail"] = str(exc)
             return updated
         if mismatch is not None:
             reason, extra = mismatch
             updated.update(extra)
-            updated["confirmations"] = self._confirmation_depth(
-                updated["block_number"]
+            decide(
+                core.ReceiptEvidence(
+                    present=True,
+                    tx_hash=tx_hash,
+                    status=1,
+                    block_number=block_number,
+                    block_hash=block_hash,
+                    confirmations=depth_safe,
+                    canonical=None,
+                ),
+                event_problem=reason,
+                event_outcome=extra.get("chain_outcome"),
+                event_detail=extra.get("detail"),
             )
-            if reason in ("ONCHAIN_OUTCOME_MISMATCH", "ONCHAIN_REWARD_MISMATCH"):
-                updated.update({"state": "MISMATCH", "reason": reason})
-            elif reason == "RPC_UNAVAILABLE":
-                # Evidence was mined but could not be verified this time; the
-                # outcome is unknown, so it must stay reconcilable, not FAILED.
-                updated.update({"state": "UNCERTAIN", "reason": reason})
-            else:
-                updated.update({"state": "FAILED", "reason": reason})
             return updated
-        depth = self._await_confirmations(updated["block_number"])
+
+        depth = self._await_confirmations(block_number)
         updated["confirmations"] = depth
         if depth < self.confirmations:
-            updated.update({"state": "PENDING", "reason": "AWAITING_CONFIRMATIONS"})
+            decide(
+                core.ReceiptEvidence(
+                    present=True,
+                    tx_hash=tx_hash,
+                    status=1,
+                    block_number=block_number,
+                    block_hash=block_hash,
+                    confirmations=depth,
+                    canonical=None,
+                )
+            )
             return updated
+
         # Clause 3: identity is verified again after the confirmation depth is
         # reached, and therefore on every reconcile-finalize, not only before
         # the wait. A mid-confirmation identity change stops the action.
         problem = self._chain_identity_problem(updated)
         if problem is not None:
             state, reason, detail = problem
-            updated.update(
-                {"state": state, "reason": reason, "confirmations": depth}
+            decide(
+                core.ReceiptEvidence(
+                    present=True,
+                    tx_hash=tx_hash,
+                    status=1,
+                    block_number=block_number,
+                    block_hash=block_hash,
+                    confirmations=depth,
+                    canonical=None,
+                ),
+                identity_problem=("MISMATCH" if state == "MISMATCH" else reason),
+                identity_detail=detail,
             )
-            if detail is not None:
-                updated["detail"] = detail
             return updated
+
+        canonical_unavailable = False
         try:
             canonical = self.rpc.call(
                 "eth_getBlockByNumber", [receipt["blockNumber"], False]
             )
         except AnvilRpcError as exc:
-            updated.update(
-                {
-                    "state": "UNCERTAIN",
-                    "reason": "RPC_UNAVAILABLE",
-                    "detail": str(exc),
-                }
+            canonical = None
+            canonical_unavailable = True
+        canonical_ok = canonical is not None and str(
+            canonical.get("hash", "")
+        ).lower() == str(block_hash).lower()
+        decision = decide(
+            core.ReceiptEvidence(
+                present=True,
+                tx_hash=tx_hash,
+                status=1,
+                block_number=block_number,
+                block_hash=block_hash,
+                confirmations=depth,
+                canonical=None if canonical_unavailable else canonical_ok,
             )
-            return updated
-        if canonical is None or str(canonical.get("hash", "")).lower() != str(
-            receipt["blockHash"]
-        ).lower():
-            updated.update(
-                {
-                    "state": "UNCERTAIN",
-                    "reason": "REORG_ROLLBACK",
-                    "resubmit_ready": True,
-                }
-            )
-            return updated
-        updated.update(
-            {
-                "state": "CONFIRMED",
-                "reason": None,
-                "confirmations": self.confirmations,
-            }
         )
-        updated.pop("detail", None)
-        updated["confirmed_at"] = self._block_time(receipt["blockNumber"])
-        return self._apply_confirmed_effects(updated)
+        if decision.kind == core.CONFIRM:
+            updated.pop("detail", None)
+            updated["confirmed_at"] = self._block_time(receipt["blockNumber"])
+            return self._apply_confirmed_effects(updated)
+        return updated
 
     def _await_and_finalize(self, result: dict[str, Any]) -> dict[str, Any]:
         tx_hash = result.get("tx_hash")
@@ -1629,6 +1687,115 @@ class AnvilChainPort:
             action, int(block_number), str(block_hash)
         )
 
+    def _strict_receipt_evidence(
+        self, receipt: dict[str, Any] | None
+    ) -> core.ReceiptEvidence | None:
+        if receipt is None:
+            return None
+        block_number = int(receipt["blockNumber"], 16)
+        tx_hash = str(receipt.get("transactionHash") or "")
+        status = int(_hex_value(receipt["status"]))
+        block_hash = str(receipt.get("blockHash") or "")
+        if status == 0:
+            # Reverted evidence is complete without depth/canonicality.
+            return core.ReceiptEvidence(
+                present=True,
+                tx_hash=tx_hash,
+                status=0,
+                block_number=block_number,
+                block_hash=block_hash,
+                summary=self._receipt_summary(receipt),
+            )
+        try:
+            depth = self._confirmation_depth(block_number)
+            block = self.rpc.call(
+                "eth_getBlockByNumber", [receipt["blockNumber"], False]
+            )
+        except AnvilRpcError:
+            return core.ReceiptEvidence(
+                present=True,
+                tx_hash=tx_hash,
+                status=status,
+                block_number=block_number,
+                block_hash=block_hash,
+                error="RPC_UNAVAILABLE",
+                summary=self._receipt_summary(receipt),
+            )
+        canonical = block is not None and str(block.get("hash", "")).lower() == (
+            block_hash.lower()
+        )
+        return core.ReceiptEvidence(
+            present=True,
+            tx_hash=tx_hash,
+            status=status,
+            block_number=block_number,
+            block_hash=block_hash,
+            confirmations=depth,
+            canonical=canonical,
+            summary=self._receipt_summary(receipt),
+        )
+
+    def _decide_reorg_record(
+        self,
+        stored: dict[str, Any],
+        *,
+        receipt: dict[str, Any] | None,
+        receipt_check_failed: bool = False,
+        pending_since: float | None = None,
+    ) -> tuple[core.ActionDecision, dict[str, Any]]:
+        """Gather the complete reorg evidence once, then apply the core decision."""
+        record = dict(stored)
+        problem = self._chain_identity_problem(record)
+        identity_code = None
+        identity_detail = None
+        if problem is not None:
+            state, reason, detail = problem
+            identity_code = "MISMATCH" if state == "MISMATCH" else reason
+            identity_detail = detail
+        event_problem = None
+        event_outcome = None
+        event_detail = None
+        extra: dict[str, Any] = {}
+        if receipt is not None and "logs" in receipt and identity_code is None:
+            probe = dict(record)
+            probe["receipt"] = self._receipt_summary(receipt)
+            probe["block_number"] = int(receipt["blockNumber"], 16)
+            probe["block_hash"] = receipt["blockHash"]
+            try:
+                mismatch = self._verify_expected_event(probe, receipt)
+            except AnvilRpcError as exc:
+                mismatch = ("RPC_UNAVAILABLE", {"detail": str(exc)})
+            if mismatch is not None:
+                event_problem, extra = mismatch
+                event_outcome = extra.get("chain_outcome")
+                event_detail = extra.get("detail")
+        evidence = core.ReorgEvidence(
+            stored=record,
+            receipt=self._strict_receipt_evidence(receipt),
+            receipt_check_failed=receipt_check_failed,
+            required_confirmations=self.confirmations,
+            identity_problem=identity_code,
+            identity_detail=identity_detail,
+            event_problem=event_problem,
+            event_outcome=event_outcome,
+            event_detail=event_detail,
+            invalidated_block_hash=record.get("invalidated_block_hash"),
+            invalidated_block_number=record.get("invalidated_block_number"),
+            now=time.time(),
+            horizon_seconds=self.reorg_recovery_horizon,
+            pending_since=(
+                pending_since
+                if pending_since is not None
+                else record.get("reorg_pending_since")
+            ),
+        )
+        decision = core.decide_reorg(evidence)
+        merged = dict(decision.mutation or record)
+        for key, value in extra.items():
+            if key not in ("chain_outcome", "detail"):
+                merged[key] = value
+        return decision, merged
+
     def _reconcile_reorged_confirmation(
         self,
         action: dict[str, Any],
@@ -1637,109 +1804,54 @@ class AnvilChainPort:
     ) -> dict[str, Any]:
         """Apply the reorg/re-mine exception table to a stored confirmation.
 
-        The original record is the preserved payload: state and block identity
-        may move, but pot fields, receipt and hash are never resampled here.
+        The original record is the preserved payload; the core decides the
+        typed transition and the callers apply it verbatim.
         """
         original = dict(action)
         original["invalidated_block_hash"] = str(invalidated_block_hash)
         original["invalidated_block_number"] = int(invalidated_block_number)
+        pending_since = time.time()
         try:
             _found, receipt = self._receipt_for_action(original)
+            check_failed = False
         except AnvilRpcError:
             receipt = None
-        if receipt is not None:
-            if _hex_value(receipt["status"]) == 1:
-                return self._remember(
-                    self._restore_confirmed_payload(original, receipt)
-                )
-            return self._remember(self._reorg_reverted_record(original, receipt))
-        pending = dict(original)
-        pending.update(
-            {
-                "state": _REORG_PENDING,
-                "reason": _REORG_PENDING,
-                "reorg_pending_since": time.time(),
-            }
+            check_failed = True
+        _decision, record = self._decide_reorg_record(
+            original,
+            receipt=receipt,
+            receipt_check_failed=check_failed,
+            pending_since=pending_since,
         )
-        pending.pop("resubmit_ready", None)
-        pending.pop("recovery", None)
-        return self._remember(pending)
+        return self._remember(record)
 
     def _reconcile_reorg_pending(self, action: dict[str, Any]) -> dict[str, Any]:
         """Wait for the same transaction; never rebroadcast a reorged record."""
         current = dict(action)
         try:
             _found, receipt = self._receipt_for_action(current)
+            check_failed = False
         except AnvilRpcError:
-            return dict(current)
-        if receipt is not None:
-            if _hex_value(receipt["status"]) == 1:
-                return self._remember(
-                    self._restore_confirmed_payload(current, receipt)
-                )
-            return self._remember(self._reorg_reverted_record(current, receipt))
-        if self._reorg_horizon_expired(current):
-            lost = dict(current)
-            lost.update({"state": _REORG_LOST, "reason": _REORG_LOST})
-            lost.pop("reorg_pending_since", None)
-            lost.pop("resubmit_ready", None)
-            lost.pop("recovery", None)
-            return self._remember(lost)
-        return dict(current)
+            receipt = None
+            check_failed = True
+        _decision, record = self._decide_reorg_record(
+            current, receipt=receipt, receipt_check_failed=check_failed
+        )
+        return self._remember(record)
 
     def _restore_confirmed_payload(
         self, preserved: dict[str, Any], receipt: dict[str, Any]
     ) -> dict[str, Any]:
-        """Restore CONFIRMED from the preserved payload with the new identity.
+        """Restore CONFIRMED only after the full canonical checks pass.
 
-        Only the block position and its coherent receipt move; every behavioural
-        fact of the first confirmation (pots, claim fields, hash) is retained.
+        The preserved payload supplies every behavioural fact; the receipt only
+        moves the block identity. The top-level and nested transaction identity
+        are made coherent by the core.
         """
-        restored = dict(preserved)
-        restored["receipt"] = self._receipt_summary(receipt)
-        restored["block_number"] = int(receipt["blockNumber"], 16)
-        restored["block_hash"] = receipt["blockHash"]
-        restored["confirmations"] = self._confirmation_depth_safe(
-            restored["block_number"]
-        )
-        restored["confirmed_at"] = self._block_time(receipt["blockNumber"])
-        restored.update({"state": "CONFIRMED", "reason": None})
-        for marker in (
-            "reorg_pending_since",
-            "invalidated_block_hash",
-            "invalidated_block_number",
-            "reorg_receipt",
-            "reverted_block_hash",
-            "reverted_block_number",
-            "resubmit_ready",
-            "recovery",
-            "detail",
-        ):
-            restored.pop(marker, None)
-        return restored
-
-    def _reorg_reverted_record(
-        self, preserved: dict[str, Any], receipt: dict[str, Any]
-    ) -> dict[str, Any]:
-        """The money did not survive the re-mine: an operator-review stop.
-
-        The original confirmed payload stays intact for inspection; the
-        reverted receipt is attached as separate evidence. No retry is armed.
-        """
-        reverted = dict(preserved)
-        reverted.update(
-            {
-                "state": _REORG_REVERTED,
-                "reason": _REORG_REVERTED,
-                "reorg_receipt": self._receipt_summary(receipt),
-                "reverted_block_hash": receipt.get("blockHash"),
-                "reverted_block_number": int(receipt["blockNumber"], 16),
-            }
-        )
-        reverted.pop("reorg_pending_since", None)
-        reverted.pop("resubmit_ready", None)
-        reverted.pop("recovery", None)
-        return reverted
+        _decision, record = self._decide_reorg_record(preserved, receipt=receipt)
+        if record.get("state") == "CONFIRMED":
+            record["_reorg_restore"] = True
+        return record
 
     def _reorg_horizon_expired(self, action: dict[str, Any]) -> bool:
         since = action.get("reorg_pending_since")
@@ -1901,14 +2013,16 @@ class AnvilChainPort:
                     return self._awaiting(current)
                 stored_nonce = int(stored_nonce)
                 if latest > stored_nonce:
+                    # Clause 5: the nonce is consumed by a mined original; the
+                    # core says reconcile, never retryable-FAILED.
                     try:
                         reconciled = self._reconcile_without_receipt(current)
                     except AnvilRpcError:
                         reconciled = None
                     if reconciled is not None:
                         return self._remember(reconciled)
-                    # The nonce is consumed but the evidence is not visible yet.
-                    # This is an unknown outcome, never a retryable FAILED.
+                    # The nonce is consumed but the evidence is not visible
+                    # yet: unknown outcome, never a retryable FAILED.
                     return self._remember(
                         self._awaiting(
                             current, current.get("reason") or "NO_RECEIPT"
@@ -1918,8 +2032,7 @@ class AnvilChainPort:
                     return self._awaiting(current)
                 # Clause 5: the send decision re-reads live receipt and nonce
                 # state inside this serialized region, at the moment of the
-                # decision. A nonce consumed by a mined original is reconciled,
-                # never blind-broadcast then classified retryable-FAILED.
+                # decision.
                 decision_receipt, decision_nonce, decision_stored = (
                     self._refresh_decision_inputs(current)
                 )
@@ -1936,10 +2049,21 @@ class AnvilChainPort:
                     # The decision inputs could not be read: never send on stale
                     # evidence.
                     return self._awaiting(current)
-                if (
-                    decision_stored is not None
-                    and decision_nonce > decision_stored
-                ):
+                decision = core.decide_in_flight(
+                    core.InFlightEvidence(
+                        stored=current,
+                        receipt=None,
+                        latest_nonce=latest,
+                        stored_nonce=stored_nonce,
+                        tx_in_flight=False,
+                        decision_receipt=None,
+                        decision_nonce=decision_nonce,
+                        decision_nonce_available=True,
+                        now=time.time(),
+                        replacement_after=self.replacement_after,
+                    )
+                )
+                if decision.kind == core.RECONCILE:
                     try:
                         reconciled = self._reconcile_without_receipt(current)
                     except AnvilRpcError:
@@ -1951,21 +2075,15 @@ class AnvilChainPort:
                             current, current.get("reason") or "NO_RECEIPT"
                         )
                     )
-                if current.get("state") == "SUBMITTED":
+                if decision.kind == core.REBROADCAST:
                     # Signed but not known to be on the chain: reproduce the
-                    # identical transaction (same nonce and gas pricing), never
-                    # a new hash.
+                    # identical transaction, never a new hash.
                     try:
                         pending = self._rebroadcast_identical(current)
                     except AnvilRpcError as exc:
                         return self._reconcile_send_failure(current, exc)
                     return self._remember(self._await_and_finalize(pending))
-                submitted_at = float(current.get("submitted_at") or 0)
-                if (
-                    current.get("resubmit_ready")
-                    or current.get("reason") == "REORG_ROLLBACK"
-                    or time.time() - submitted_at >= self.replacement_after
-                ):
+                if decision.kind == core.REPLACE:
                     # The documented replacement path: the original is neither
                     # mined nor in flight, so a superseding hash is recorded.
                     pending = self._replace_locked(current)
@@ -1984,9 +2102,15 @@ class AnvilChainPort:
                 return self._remember(self._awaiting(current))
             if reconciled is not None:
                 return self._remember(reconciled)
-            if current.get("resubmit_ready") or current.get(
-                "reason"
-            ) == "REORG_ROLLBACK":
+            decision = core.decide_in_flight(
+                core.InFlightEvidence(
+                    stored=current,
+                    receipt=None,
+                    now=time.time(),
+                    replacement_after=self.replacement_after,
+                )
+            )
+            if decision.kind == core.REPLACE_FRESH_NONCE:
                 pending = self._replace_locked(current, fresh_nonce=True)
                 if pending.get("state") in ("PENDING", "SUBMITTED"):
                     return self._remember(self._await_and_finalize(pending))
@@ -1998,96 +2122,31 @@ class AnvilChainPort:
             return self._remember(current)
 
     def _remember(self, result: dict[str, Any]) -> dict[str, Any]:
-        """Store an action unless it would rewrite an already-confirmed result.
+        """The sole write funnel; the decision core owns the write-once table.
 
-        CONFIRMED is write-once. Every writer of action state funnels through
-        here. The only permitted transitions are the binding reorg/re-mine
-        exception table: REORG_PENDING/REORG_REVERTED preserve the payload, and
-        a same-transaction re-mine moves only the block position. Everything
-        else returns the stored confirmation verbatim, including stale events.
+        CONFIRMED is immutable outside the reorg/re-mine exception table. The
+        core also protects preserved reorg payloads and operator stops from
+        delayed timeouts, and keeps one coherent transaction identity.
         """
         with self._state_lock:
-            existing = self._stored_confirmation(result)
-            if existing is not None:
-                key = existing["operation_key"]
-                if self._is_stale_reorg_event(existing, result):
-                    # A delayed event for an older generation never downgrades
-                    # a newer canonical confirmation.
-                    return dict(existing)
-                if self._is_reorg_event(existing, result):
-                    self._actions[key] = dict(result)
-                    self._persist()
-                    return dict(result)
-                if self._is_remined(existing, result):
-                    # The same frozen transaction mined into a new canonical
-                    # block. The payload is preserved verbatim; the block
-                    # identity and its nested receipt move together.
-                    updated = dict(existing)
-                    for field in (
-                        "block_hash",
-                        "block_number",
-                        "confirmations",
-                        "confirmed_at",
-                        "receipt",
-                    ):
-                        if result.get(field) is not None:
-                            updated[field] = result[field]
-                    updated.update({"state": "CONFIRMED", "reason": None})
-                    for marker in (
-                        "reorg_pending_since",
-                        "invalidated_block_hash",
-                        "invalidated_block_number",
-                        "reorg_receipt",
-                        "reverted_block_hash",
-                        "reverted_block_number",
-                        "resubmit_ready",
-                        "recovery",
-                        "detail",
-                    ):
-                        updated.pop(marker, None)
-                    self._actions[key] = updated
-                    self._persist()
-                    return dict(updated)
+            incoming = dict(result)
+            incoming.pop("_reorg_restore", None)
+            existing = self._stored_confirmation(incoming)
+            if existing is None:
+                existing = self._actions.get(incoming.get("operation_key"))
+            decision = core.decide_write(existing, incoming, now=time.time())
+            if decision.is_noop and existing is not None:
                 return dict(existing)
-            self._actions[result["operation_key"]] = dict(result)
+            record = dict(decision.record)
+            record.pop("_reorg_restore", None)
+            key = (
+                existing.get("operation_key")
+                if existing is not None
+                else record.get("operation_key")
+            )
+            self._actions[key] = record
             self._persist()
-            return dict(result)
-
-    @staticmethod
-    def _is_stale_reorg_event(
-        existing: dict[str, Any], result: dict[str, Any]
-    ) -> bool:
-        """True when the event invalidates a block older than the stored one."""
-        if existing.get("state") != "CONFIRMED":
-            return False
-        invalidated = result.get("invalidated_block_hash")
-        existing_hash = existing.get("block_hash")
-        if not invalidated or not existing_hash:
-            return False
-        return str(invalidated).lower() != str(existing_hash).lower()
-
-    @staticmethod
-    def _is_reorg_event(existing: dict[str, Any], result: dict[str, Any]) -> bool:
-        return (
-            existing.get("state") == "CONFIRMED"
-            and result.get("state")
-            in (_REORG_PENDING, _REORG_REVERTED, _REORG_LOST)
-            and str(existing.get("tx_hash") or "").lower()
-            == str(result.get("tx_hash") or "").lower()
-        )
-
-    @staticmethod
-    def _is_remined(existing: dict[str, Any], result: dict[str, Any]) -> bool:
-        return (
-            existing.get("state") == "CONFIRMED"
-            and result.get("state") == "CONFIRMED"
-            and bool(existing.get("tx_hash"))
-            and str(existing.get("tx_hash")).lower()
-            == str(result.get("tx_hash") or "").lower()
-            and bool(result.get("block_hash"))
-            and str(result.get("block_hash")).lower()
-            != str(existing.get("block_hash") or "").lower()
-        )
+            return dict(record)
 
     def _stored_confirmation(
         self, result: dict[str, Any]

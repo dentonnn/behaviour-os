@@ -108,3 +108,67 @@ def reorg_pending_record(
         }
     )
     return record
+
+
+class StaticRecoveryRpc:
+    """Deterministic evidence for restore-path tests; never dials out."""
+
+    def __init__(
+        self,
+        *,
+        canonical_hash: str = NEW_BLOCK_HASH,
+        chain_id: int = CHAIN_ID,
+        latest_block: int = 100,
+        logs: list[dict[str, Any]] | None = None,
+    ) -> None:
+        self.canonical_hash = canonical_hash
+        self.chain_id = chain_id
+        self.latest_block = latest_block
+        self.logs = logs or []
+
+    def call(self, method: str, params=None):
+        params = params or []
+        if method == "eth_chainId":
+            return hex(self.chain_id)
+        if method == "eth_blockNumber":
+            return hex(self.latest_block)
+        if method == "eth_getTransactionCount":
+            return "0x5"
+        if method == "eth_getTransactionByHash":
+            return None
+        if method == "eth_getBalance":
+            return "0x0"
+        if method == "eth_gasPrice":
+            return "0x1"
+        if method == "eth_getCode":
+            return "0x6000"
+        if method == "eth_getBlockByNumber":
+            return {
+                "hash": self.canonical_hash,
+                "number": params[0] if params else "0x0",
+                "timestamp": "0x1",
+            }
+        if method == "eth_getTransactionReceipt":
+            return None
+        if method == "eth_getLogs":
+            return list(self.logs)
+        if method == "eth_sendRawTransaction":
+            return "0x" + "11" * 32
+        if method == "eth_call":
+            selector = str(params[0].get("data", ""))[:10]
+            from eth_abi import encode as abi_encode
+            from eth_utils import keccak
+
+            chain_id_selector = "0x" + keccak(text="chainId()")[:4].hex()
+            depositor_selector = "0x" + keccak(text="depositor()")[:4].hex()
+            payee_selector = "0x" + keccak(text="payee()")[:4].hex()
+            settler_selector = "0x" + keccak(text="settler()")[:4].hex()
+            if selector == chain_id_selector:
+                return "0x" + abi_encode(["uint256"], [self.chain_id]).hex()
+            if selector in (depositor_selector, payee_selector, settler_selector):
+                return "0x" + abi_encode(
+                    ["address"], [ANVIL_ACCOUNTS[0][0]]
+                ).hex()
+            return "0x" + abi_encode(["uint256"], [0]).hex()
+        raise AssertionError(f"unexpected rpc method {method}")
+
