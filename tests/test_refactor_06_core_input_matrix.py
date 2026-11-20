@@ -230,3 +230,37 @@ def test_core_matrix_accounting_reconciles_the_whole_corpus():
     assert reconciled == enumerated_corpus
     assert reconciled == 372
     assert len(reachable) + len(skipped) == len(ALL_CELLS)
+
+
+HASHLESS_RECEIPT_CELLS = [
+    (surface, receipt, "NO_HASH", "CONSUMED_BY_ORIGINAL", identity)
+    for surface in ("SETTLE", "REWARD")
+    for receipt in ("PRESENT_1", "HIDDEN")
+    for identity in IDENTITIES
+]
+
+
+@pytest.mark.parametrize(
+    "surface,receipt,txid,nonce,identity", HASHLESS_RECEIPT_CELLS
+)
+def test_hashless_receipt_cells_are_reachable_and_execute(
+    surface, receipt, txid, nonce, identity
+):
+    assert _skip_reason(surface, receipt, txid, nonce, identity) is None
+
+    evidence, effect_exists = _evidence(surface, receipt, txid, nonce, identity)
+    decision = core.decide_action(evidence)
+
+    if receipt == "HIDDEN":
+        assert decision.kind in (core.RECONCILE, core.PENDING, core.UNCERTAIN)
+        return
+    if identity == "VAULT_UNAVAILABLE":
+        assert decision.kind == core.UNCERTAIN
+        assert decision.reason == "IDENTITY_UNAVAILABLE"
+        return
+    if identity == "LIVE_CHANGED":
+        assert decision.kind == core.MISMATCH_STOP
+        assert decision.reason == "WRONG_CHAIN_ID"
+        return
+    assert effect_exists is True
+    assert decision.kind == core.CONFIRM
