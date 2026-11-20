@@ -383,3 +383,28 @@ def test_mcp_settlement_view_reports_the_persisted_operator_review(tmp_path):
     assert settlement["state"] == "CONFIRMED", settlement
     assert settlement["recovery_state"] == "OPERATOR_REVIEW", settlement
     assert settlement["operator_review"] == annotation, settlement
+
+
+def test_mcp_reward_view_reports_the_persisted_operator_review(tmp_path):
+    from tests.test_reward_milestone import _day, _pot_scenario
+
+    engine, chain, clock, milestone_index = _pot_scenario(tmp_path, 10)
+    engine.process_pending_effects()
+    day = _day(milestone_index)
+    allocation = engine.status(day)["reward"]["allocation"]
+    assert allocation is not None
+    key = allocation["operation_key"]
+    annotation = {
+        "kind": "MISMATCH_STOP",
+        "state": "MISMATCH",
+        "reason": "WRONG_CHAIN_ID",
+    }
+    chain._reload()
+    chain._state["actions"][key]["operator_review"] = annotation
+    chain._save()
+
+    engine.recover()
+
+    reward = engine.status(day)["reward"]["allocation"]
+    assert reward["state"] == "CONFIRMED", reward
+    assert reward["operator_review"] == annotation, reward
