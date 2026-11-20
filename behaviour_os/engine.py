@@ -1414,6 +1414,7 @@ class Engine:
             "confirmations": raw.get("confirmations"),
             "superseded_tx_hashes": raw.get("superseded_tx_hashes", []),
             "receipt": receipt,
+            "operator_review": raw.get("operator_review"),
         }
 
     def _claim_reason_and_state(self, conn, row) -> tuple[str | None, str]:
@@ -1752,6 +1753,7 @@ class Engine:
             "confirmations": raw.get("confirmations"),
             "superseded_tx_hashes": raw.get("superseded_tx_hashes", []),
             "receipt": raw.get("receipt"),
+            "operator_review": raw.get("operator_review"),
             "kind": row["kind"]
             or (
                 "REWARD"
@@ -1978,7 +1980,10 @@ class Engine:
                     status.get("block_hash") == stored.get("block_hash")
                     and status.get("tx_hash") == action["tx_hash"]
                 )
-                if same_state and same_position:
+                same_review = status.get("operator_review") == stored.get(
+                    "operator_review"
+                )
+                if same_state and same_position and same_review:
                     continue
                 self._apply_action_result(conn, action, status, now)
                 reconciled.append(
