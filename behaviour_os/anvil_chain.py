@@ -1094,21 +1094,22 @@ class AnvilChainPort:
         """
         try:
             current_chain = _hex_value(self.rpc.call("eth_chainId"))
+            live_failed = False
         except AnvilRpcError:
-            return ("UNCERTAIN", "RPC_UNAVAILABLE", None), None
+            current_chain = None
+            live_failed = True
         vault_chain = self._vault_chain_id()
-        if vault_chain is None:
-            return ("UNCERTAIN", "IDENTITY_UNAVAILABLE", None), None
-        if vault_chain != current_chain:
-            return ("MISMATCH", "WRONG_CHAIN_ID", None), None
-        if expected_chain_id is not None:
-            try:
-                stored_chain = int(expected_chain_id)
-            except (TypeError, ValueError):
-                return ("MISMATCH", "WRONG_CHAIN_ID", None), None
-            if stored_chain != vault_chain:
-                return ("MISMATCH", "WRONG_CHAIN_ID", None), None
-        return None, int(vault_chain)
+        state, reason, verified_chain = core.decide_send_identity(
+            core.SendIdentityEvidence(
+                live_chain_id=current_chain,
+                vault_chain_id=vault_chain,
+                expected_chain_id=expected_chain_id,
+                live_check_failed=live_failed,
+            )
+        )
+        if state == "OK":
+            return None, verified_chain
+        return (state, reason, None), None
 
     def _pre_send_identity_problem(
         self, expected_chain_id: int | str | None = None
