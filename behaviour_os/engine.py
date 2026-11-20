@@ -1657,11 +1657,12 @@ class Engine:
 
     @staticmethod
     def _settlement_next_action(settlement: dict[str, Any] | None) -> str:
-        state = (settlement or {}).get("state")
-        reason = (settlement or {}).get("reason")
-        decision = decide_action(
-            ActionEvidence(stored={"state": state or "PENDING", "reason": reason})
+        stored = (
+            {"state": "PENDING", "reason": None}
+            if settlement is None
+            else Engine._claim_decision_evidence(settlement)
         )
+        decision = decide_action(ActionEvidence(stored=stored))
         return action_guidance(decision, surface="settlement")
 
     def _settlement_response(self, conn, day: date, evaluation) -> dict[str, Any]:
