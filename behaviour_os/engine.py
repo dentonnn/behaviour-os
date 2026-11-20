@@ -504,6 +504,11 @@ class Engine:
                 "amount_wei": event["amount_wei"],
                 "state": event["state"],
                 "reason": event["reason"],
+                "recovery_state": (
+                    "OPERATOR_REVIEW"
+                    if review is not None
+                    else _recovery_state(event["state"], event["reason"])
+                ),
                 "reward_id": event["reward_id"],
                 "operation_key": event["operation_key"],
                 "claim_id": event["claim_id"],
@@ -1443,6 +1448,13 @@ class Engine:
         reason = self._action_reason(conn, row["operation_key"])
         return reason, _recovery_state(row["state"], reason)
 
+    @staticmethod
+    def _claim_decision_evidence(item: dict[str, Any]) -> dict[str, Any]:
+        review = item.get(OPERATOR_REVIEW_KEY)
+        if isinstance(review, dict):
+            return {"state": review.get("state"), "reason": review.get("reason")}
+        return {"state": item.get("state"), "reason": item.get("reason")}
+
     def _claims_view(self, conn, day: date) -> list[dict[str, Any]]:
         rows = conn.execute(
             "SELECT * FROM claims WHERE local_date = ? ORDER BY claim_id",
@@ -1867,15 +1879,17 @@ class Engine:
             claims = conn.execute(
                 "SELECT * FROM claims ORDER BY created_at, claim_id"
             ).fetchall()
+            claim_views = [self._claim_view(conn, row) for row in claims]
             outstanding = [
-                self._claim_view(conn, row)
-                for row in claims
-                if row["state"] != "CONFIRMED"
+                item
+                for item in claim_views
+                if item["state"] != "CONFIRMED"
+                or item.get(OPERATOR_REVIEW_KEY) is not None
             ]
             decisions = [
                 decide_action(
                     ActionEvidence(
-                        stored={"state": item["state"], "reason": item["reason"]}
+                        stored=self._claim_decision_evidence(item)
                     )
                 )
                 for item in outstanding
@@ -1891,7 +1905,7 @@ class Engine:
                 )
             response = {
                 "ok": True,
-                "claims": [self._claim_view(conn, row) for row in claims],
+                "claims": claim_views,
                 "attempted": results,
                 "outstanding": outstanding,
                 "next_action": action_guidance(representative, surface="claim"),
