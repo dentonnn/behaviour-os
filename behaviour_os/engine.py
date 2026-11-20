@@ -10,6 +10,10 @@ from typing import Any
 
 from behaviour_os.errors import CorosUnavailable, DomainError, OperationalBlocker
 from behaviour_os.models import ObservationInput
+from behaviour_os.recovery_core import (
+    RETRYABLE_REASONS,
+    recovery_state as _recovery_state,
+)
 from behaviour_os.repository import SQLiteRepository
 from behaviour_os.timeutil import (
     SERVICE_TIMEZONE,
@@ -44,40 +48,6 @@ COVERAGE_WARNINGS = {
 RULE_VERSION = "bos-rules-v1"
 REPEAT_MILESTONE_REASON = "REPEAT_MILESTONE_DISABLED"
 MAX_EFFECT_PASSES = 4
-
-RETRYABLE_REASONS = frozenset(
-    {
-        "REVERTED",
-        "TRANSFER_REVERTED",
-        "GAS_UNFUNDED",
-        "RPC_UNAVAILABLE",
-        "NO_RECEIPT",
-        "AWAITING_CONFIRMATIONS",
-        "NONCE_CONSUMED_UNRECONCILED",
-    }
-)
-
-
-def _recovery_state(state: str, reason: str | None) -> str:
-    if state == "CONFIRMED":
-        return "CONFIRMED"
-    if state == "OUTSTANDING":
-        return "OUTSTANDING"
-    if state == "MISMATCH":
-        return "OPERATOR_REVIEW"
-    if state in ("PENDING", "SUBMITTED"):
-        return "AWAITING_CONFIRMATIONS"
-    if state == "REORG_PENDING":
-        return "AWAITING_RECONCILIATION"
-    if state in ("REORG_REVERTED", "REORG_LOST"):
-        return "OPERATOR_REVIEW"
-    if state == "UNCERTAIN":
-        return "AWAITING_RECONCILIATION"
-    if state == "QUEUED":
-        return "QUEUED"
-    if state == "FAILED" and reason in RETRYABLE_REASONS:
-        return "RETRYABLE"
-    return "FAILED"
 
 
 @dataclass(frozen=True)
@@ -1801,9 +1771,7 @@ class Engine:
             self._advance(conn)
             now = self._now()
             rows = conn.execute(
-                "SELECT * FROM claims WHERE state IN"
-                " ('OUTSTANDING', 'PENDING', 'SUBMITTED', 'FAILED', 'UNCERTAIN')"
-                " ORDER BY created_at, claim_id"
+                "SELECT * FROM claims ORDER BY created_at, claim_id"
             ).fetchall()
             if not rows:
                 response = {
@@ -1814,7 +1782,14 @@ class Engine:
                 }
                 self._record_request(conn, request_id, "claim", payload, response)
                 return response
-            round_nonces = rows
+            retryable_states = {
+                "OUTSTANDING",
+                "PENDING",
+                "SUBMITTED",
+                "FAILED",
+                "UNCERTAIN",
+            }
+            round_nonces = [row for row in rows if row["state"] in retryable_states]
 
         results = []
         for row in round_nonces:
@@ -1871,6 +1846,9 @@ class Engine:
                 for row in claims
                 if row["state"] != "CONFIRMED"
             ]
+            operator_stops = any(
+                item["recovery_state"] == "OPERATOR_REVIEW" for item in outstanding
+            )
             response = {
                 "ok": True,
                 "claims": [self._claim_view(conn, row) for row in claims],
@@ -1879,7 +1857,13 @@ class Engine:
                 "next_action": (
                     "All claims are confirmed."
                     if not outstanding
-                    else "At least one claim remains outstanding; retry claim."
+                    else (
+                        "Operator review required: at least one claim is a typed "
+                        "recovery stop (reorg-reverted/lost or mismatch); it is "
+                        "preserved for inspection and is not retried automatically."
+                        if operator_stops
+                        else "At least one claim remains outstanding; retry claim."
+                    )
                 ),
             }
             self._record_request(conn, request_id, "claim", payload, response)
