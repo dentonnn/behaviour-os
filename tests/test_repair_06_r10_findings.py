@@ -381,4 +381,5 @@ def test_mcp_settlement_view_reports_the_persisted_operator_review(tmp_path):
 
     settlement = asyncio.run(journey())["settlement"]
     assert settlement["state"] == "CONFIRMED", settlement
+    assert settlement["recovery_state"] == "OPERATOR_REVIEW", settlement
     assert settlement["operator_review"] == annotation, settlement

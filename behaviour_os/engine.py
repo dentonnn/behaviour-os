@@ -1395,11 +1395,16 @@ class Engine:
         intent = json.loads(row["intent_json"])
         raw = json.loads(row["receipt_json"]) if row["receipt_json"] else {}
         receipt = raw.get("receipt") if isinstance(raw, dict) else None
+        review = raw.get("operator_review") if isinstance(raw, dict) else None
         return {
             "operation_key": row["operation_key"],
             "kind": row["kind"],
             "state": row["state"],
-            "recovery_state": _recovery_state(row["state"], raw.get("reason")),
+            "recovery_state": (
+                "OPERATOR_REVIEW"
+                if review is not None
+                else _recovery_state(row["state"], raw.get("reason"))
+            ),
             "reason": raw.get("reason"),
             "outcome": intent.get("outcome"),
             "chain_outcome": raw.get("chain_outcome"),
@@ -1736,6 +1741,8 @@ class Engine:
                 loaded = {}
             if isinstance(loaded, dict):
                 raw = loaded
+        if raw.get("operator_review") is not None:
+            recovery_state = "OPERATOR_REVIEW"
         return {
             "claim_id": row["claim_id"],
             "amount_wei": row["amount_wei"],
