@@ -888,6 +888,12 @@ def decide_action(evidence: ActionEvidence) -> ActionDecision:
             )
         return ActionDecision(NOOP, None, dict(stored))
 
+    if state == "FAILED":
+        reason = stored.get("reason")
+        if reason in RETRYABLE_REASONS:
+            return ActionDecision(RETRY, reason, dict(stored))
+        return ActionDecision(FAILED, reason, dict(stored))
+
     if state not in IN_FLIGHT_STATES:
         return ActionDecision(NOOP, None, dict(stored))
 

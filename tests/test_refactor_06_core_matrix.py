@@ -139,3 +139,23 @@ def test_stale_reorg_generations_are_noops_in_both_directions():
 
 def test_temporal_total_is_45_reachable_cells():
     assert len(list(itertools.product(DELAYS, RECEIPT_ARRIVALS, IDENTITIES))) == 45
+
+
+def test_failed_records_are_retryable_or_typed_terminal():
+    retryable = core.decide_action(
+        core.ActionEvidence(
+            stored={"kind": "SETTLE", "state": "FAILED", "reason": "REVERTED"}
+        )
+    )
+    assert retryable.kind == core.RETRY
+    terminal = core.decide_action(
+        core.ActionEvidence(
+            stored={
+                "kind": "SETTLE",
+                "state": "FAILED",
+                "reason": "NO_SUBMISSION_EVIDENCE",
+            }
+        )
+    )
+    assert terminal.kind == core.FAILED
+    assert terminal.reason == "NO_SUBMISSION_EVIDENCE"
