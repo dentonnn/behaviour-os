@@ -281,6 +281,30 @@ delivered for Denton's review (`02-concept-revision-v1.md`).
   fresh-context claim); the filter-sensitivity drift lesson also
   recorded.
 
+- **D32 — ticket 05 integrated (Gate B receipt).** Denton's word: "ticket 5
+  - merge" (chat, 2026-11-20). main @ 6691432 merges
+  `ticket/05-seven-day-reward` (d464020) — clean merge, no conflicts;
+  pushed and verified by readback. Review cycle r1–r6 (fresh reviewer each
+  round, r5 corroborated by two independent reviewers): findings 6→3→2→1→1→0,
+  closed by two structural specification upgrades — the complete replay
+  STATE TABLE (r4) and the WRITE-ONCE clause with `_remember` as sole
+  writer under a state lock (r5, corroborated). Suites verified by builder,
+  coordinator and fresh reviewers; merged-main fresh run by coordinator:
+  forge 26 (4 invariants) + pytest 252, both exit 0. First-milestone-only
+  scope (repeat cadence DISABLED, typed) per the build ruling — the
+  repeat-cadence operator decision remains open.
+
+- **D33 — ticket 06 Option A authorized (Denton, chat 2026-11-20: "ticket 6
+  - option A").** The consolidation refactor proceeds: one
+  evidence-in/decision-out core function for every action-state decision,
+  the 324-cell matrix executed against it, and the seven r6 findings as
+  its first test suite. Per the D31 flag: this is a mid-flight rewrite of
+  the decision layer, explicitly authorized. The full corpus (clauses
+  1–8, write-once, the exception table) is the binding specification;
+  behavior is preserved where the spec is met and fixed where the seven
+  findings demand. All existing regressions (633 pytest / forge) must stay
+  green.
+
 - **D30 — O1 freshness probe resolved (negative).** Coordinator probe
   2026-11-19 (live `coros_queryDevices` via the Mac's authenticated MCP;
   fixture `queryDevices-20261119.json` in the orchestration workspace,
