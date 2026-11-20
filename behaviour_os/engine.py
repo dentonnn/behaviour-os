@@ -1243,19 +1243,34 @@ class Engine:
                         "after_seq": last["id"],
                     }
                 )
+            records = [
+                self._history_record(conn, row, max_observation_seq, as_of)
+                for row in page_rows
+            ]
+            review_guidance = next(
+                (
+                    guidance
+                    for guidance in (
+                        self._day_review_guidance(
+                            record["settlement"], record["claims"], record["reward"]
+                        )
+                        for record in records
+                    )
+                    if guidance
+                ),
+                None,
+            )
             return {
                 "ok": True,
                 "from_date": iso_date(start),
                 "to_date": iso_date(end),
                 "page_size": page_size,
                 "reward_rule": self._reward_rule_view(conn),
-                "records": [
-                    self._history_record(conn, row, max_observation_seq, as_of)
-                    for row in page_rows
-                ],
+                "records": records,
                 "has_more": has_more,
                 "next_cursor": next_cursor,
-                "next_action": (
+                "next_action": review_guidance
+                or (
                     "Request the next page with next_cursor."
                     if has_more
                     else "The requested range is complete."
@@ -1454,6 +1469,27 @@ class Engine:
         if isinstance(review, dict):
             return {"state": review.get("state"), "reason": review.get("reason")}
         return {"state": item.get("state"), "reason": item.get("reason")}
+
+    @classmethod
+    def _operator_review_guidance(cls, *items: Any) -> str | None:
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            decision = decide_action(
+                ActionEvidence(stored=cls._claim_decision_evidence(item))
+            )
+            if is_operator_stop(decision):
+                return action_guidance(decision)
+        return None
+
+    @classmethod
+    def _day_review_guidance(
+        cls, settlement: Any, claims: Any, reward: Any
+    ) -> str | None:
+        allocation = reward.get("allocation") if isinstance(reward, dict) else None
+        return cls._operator_review_guidance(
+            settlement, *(claims or ()), allocation
+        )
 
     def _claims_view(self, conn, day: date) -> list[dict[str, Any]]:
         rows = conn.execute(
@@ -2000,6 +2036,7 @@ class Engine:
     def recover(self) -> dict[str, Any]:
         now = self._now()
         reconciled: list[dict[str, Any]] = []
+        review_guidance = None
         with self.repo.transaction() as conn:
             actions = conn.execute(
                 "SELECT * FROM chain_actions ORDER BY updated_at, operation_key"
@@ -2014,6 +2051,14 @@ class Engine:
                         stored = json.loads(action["receipt_json"])
                     except (TypeError, ValueError):
                         stored = {}
+                if review_guidance is None and isinstance(stored, dict):
+                    if stored.get(OPERATOR_REVIEW_KEY) is not None:
+                        review_guidance = self._operator_review_guidance(stored)
+                if (
+                    review_guidance is None
+                    and status.get(OPERATOR_REVIEW_KEY) is not None
+                ):
+                    review_guidance = self._operator_review_guidance(status)
                 same_state = status.get("state") == action["state"]
                 same_position = (
                     status.get("block_hash") == stored.get("block_hash")
@@ -2042,7 +2087,8 @@ class Engine:
             "ok": True,
             "reconciled": reconciled,
             "processed": processed,
-            "next_action": "Recovery reconciled chain actions and elapsed dates.",
+            "next_action": review_guidance
+            or "Recovery reconciled chain actions and elapsed dates.",
         }
 
     def ingest(self) -> dict[str, Any]:
@@ -2106,6 +2152,9 @@ class Engine:
                     "target_snapshot": evaluation["target_snapshot"],
                     "multiplier_snapshot": evaluation["multiplier_snapshot"],
                 }
+            settlement = self._settlement_view(conn, day)
+            claims = self._claims_view(conn, day)
+            reward = self._reward_view(conn, day)
             return {
                 "ok": True,
                 "effective_date": iso_date(day),
@@ -2124,10 +2173,13 @@ class Engine:
                     "miss_flag": bool(latest["miss_flag_after"]) if latest is not None else False,
                 },
                 "coverage": self._coverage(conn, day),
-                "settlement": self._settlement_view(conn, day),
-                "claims": self._claims_view(conn, day),
-                "reward": self._reward_view(conn, day),
-                "next_action": (
+                "settlement": settlement,
+                "claims": claims,
+                "reward": reward,
+                "next_action": self._day_review_guidance(
+                    settlement, claims, reward
+                )
+                or (
                     "The day is frozen; no further input can change it."
                     if evaluation is not None
                     else "Check in before local midnight."
