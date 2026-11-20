@@ -216,23 +216,10 @@ class Engine:
             elif tool == "claim":
                 claims = self._all_claim_views(conn)
                 self._overlay_claims(response.get("claims"), claims)
-                current_by_id = {item["claim_id"]: item for item in claims}
-                outstanding = []
-                for item in response.get("claims", []):
-                    if not isinstance(item, dict):
-                        continue
-                    current = current_by_id.get(item.get("claim_id"))
-                    if current is not None:
-                        self._overlay_derived(item, current)
-                    if (
-                        item.get("state") != "CONFIRMED"
-                        or item.get(OPERATOR_REVIEW_KEY) is not None
-                    ):
-                        outstanding.append(item)
+                claim_guidance, outstanding = self._claim_next_action(claims)
                 response["outstanding"] = outstanding
-                claim_guidance, _ = self._claim_next_action(claims)
                 response["next_action"] = (
-                    self._operator_review_guidance(*claims) or claim_guidance
+                    self._persisted_operator_guidance(conn) or claim_guidance
                 )
             else:
                 guidance = self._persisted_operator_guidance(conn)
