@@ -473,16 +473,36 @@ def _stale_reorg_generation(
     return _norm(invalidated) != _norm(existing_hash)
 
 
+def _restores_invalidated_block(
+    existing: Mapping[str, Any], incoming: Mapping[str, Any]
+) -> bool:
+    """Whether the write is an explicit restore of the stored block identity.
+
+    A reorg restore carries the invalidated block that the stored confirmation
+    occupied; that is the only same-height path allowed to move the identity.
+    """
+    if incoming.get("_reorg_restore"):
+        return True
+    invalidated = incoming.get("invalidated_block_hash")
+    existing_hash = existing.get("block_hash")
+    return bool(
+        invalidated
+        and existing_hash
+        and _norm(invalidated) == _norm(existing_hash)
+    )
+
+
 def _incoming_generation_older(
     existing: Mapping[str, Any], incoming: Mapping[str, Any]
 ) -> bool:
     """Order by full block identity, not block number alone.
 
     A delayed writer for a superseded identity at the same height is stale too:
-    only the active intent's own re-mine (or an explicit reorg restore) may
-    move the block identity at an unchanged height.
+    only an explicit reorg restore of the stored block may move the block
+    identity at an unchanged height. The transaction hash is not identity
+    evidence here: a same-transaction write on another fork is still stale.
     """
-    if incoming.get("_reorg_restore"):
+    if _restores_invalidated_block(existing, incoming):
         return False
     existing_gen = _generation(existing)
     incoming_gen = _generation(incoming)
@@ -497,10 +517,9 @@ def _incoming_generation_older(
     if existing_hash and incoming_hash:
         if _norm(existing_hash) == _norm(incoming_hash):
             return False
-        # At the same height a different block is only a legitimate re-mine of
-        # the active intent; a delayed writer for a superseded identity is
-        # stale and must not overwrite the newer confirmation.
-        return not _same_intent(existing, incoming)
+        # Same height, different block: a delayed writer for a superseded fork
+        # is stale even when it carries the same transaction hash.
+        return True
     return False
 
 

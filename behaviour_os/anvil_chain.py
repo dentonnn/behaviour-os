@@ -1155,6 +1155,36 @@ class AnvilChainPort:
             return ("MISMATCH", "WRONG_CHAIN_ID", None)
         return None
 
+    def _bound_reorg_identity_problem(
+        self, record: dict[str, Any], verified_chain_id: int | None
+    ) -> tuple[str, str, str | None] | None:
+        """Verify at the decision point that the gathered identity still holds.
+
+        The chain identity captured before the gather is the value the evidence
+        describes. If the live chain or the vault's immutable chainId() has
+        drifted, the evidence is not consistent and the decision fails closed.
+        """
+        if verified_chain_id is None:
+            return ("UNCERTAIN", "IDENTITY_UNAVAILABLE", None)
+        try:
+            current_chain = _hex_value(self.rpc.call("eth_chainId"))
+        except AnvilRpcError as exc:
+            return ("UNCERTAIN", "RPC_UNAVAILABLE", str(exc))
+        vault_chain = self._vault_chain_id()
+        if vault_chain is None:
+            return ("UNCERTAIN", "IDENTITY_UNAVAILABLE", None)
+        try:
+            stored_chain = int(record.get("chain_id"))
+        except (TypeError, ValueError):
+            return ("MISMATCH", "WRONG_CHAIN_ID", None)
+        if (
+            stored_chain != verified_chain_id
+            or vault_chain != verified_chain_id
+            or current_chain != verified_chain_id
+        ):
+            return ("MISMATCH", "WRONG_CHAIN_ID", None)
+        return None
+
     def _finalize(
         self, result: dict[str, Any], receipt: dict[str, Any]
     ) -> dict[str, Any]:
@@ -1760,10 +1790,16 @@ class AnvilChainPort:
         problem = self._chain_identity_problem(record)
         identity_code = None
         identity_detail = None
+        verified_chain_id = None
         if problem is not None:
             state, reason, detail = problem
             identity_code = "MISMATCH" if state == "MISMATCH" else reason
             identity_detail = detail
+        else:
+            try:
+                verified_chain_id = int(record.get("chain_id"))
+            except (TypeError, ValueError):
+                verified_chain_id = None
         event_problem = None
         event_outcome = None
         event_detail = None
@@ -1781,9 +1817,16 @@ class AnvilChainPort:
                 event_problem, extra = mismatch
                 event_outcome = extra.get("chain_outcome")
                 event_detail = extra.get("detail")
+        receipt_evidence = self._strict_receipt_evidence(receipt)
+        if identity_code is None:
+            drift = self._bound_reorg_identity_problem(record, verified_chain_id)
+            if drift is not None:
+                state, reason, detail = drift
+                identity_code = "MISMATCH" if state == "MISMATCH" else reason
+                identity_detail = detail
         evidence = core.ReorgEvidence(
             stored=record,
-            receipt=self._strict_receipt_evidence(receipt),
+            receipt=receipt_evidence,
             receipt_check_failed=receipt_check_failed,
             required_confirmations=self.confirmations,
             identity_problem=identity_code,
