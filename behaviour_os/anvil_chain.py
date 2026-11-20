@@ -727,19 +727,13 @@ class AnvilChainPort:
         """
         vault_chain = self._vault_chain_id()
         live_chain, live_failed = self._live_chain_id()
-        if live_failed or live_chain is None:
-            return BoundIdentity(
-                live_chain_id=live_chain,
-                vault_chain_id=vault_chain,
-                problem="UNCERTAIN",
-                reason="RPC_UNAVAILABLE",
-            )
         decision = core.decide_action(
             core.ActionEvidence(
                 send_identity=core.SendIdentityEvidence(
                     live_chain_id=live_chain,
                     vault_chain_id=vault_chain,
                     expected_chain_id=expected_chain_id,
+                    live_check_failed=live_failed,
                 )
             )
         )
