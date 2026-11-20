@@ -270,7 +270,9 @@ def test_annotation_never_evaporates_when_identity_returns(surface):
     assert annotated.get("operator_review") is not None
 
     # A later legitimate restore of the same payload must keep the annotation.
-    port.rpc = StaticRecoveryRpc(canonical_hash=NEW_BLOCK_HASH, chain_id=CHAIN_ID)
+    port.rpc = _VaultReadSwitchRpc(
+        receipt=_remine_receipt(), switch_on_vault_read=99
+    )
     again = port.action_status(key)
 
     assert again["state"] == "CONFIRMED"

@@ -137,6 +137,34 @@ def _terminal_stop(record: Mapping[str, Any]) -> ActionDecision | None:
     return None
 
 
+OPERATOR_REVIEW_KEY = "operator_review"
+
+
+def _operator_review_annotation(
+    incoming: Mapping[str, Any],
+) -> dict[str, Any] | None:
+    """The typed stop carried as a review annotation, never as a new payload.
+
+    A stored CONFIRMED record is write-once. A later detected stop (typically an
+    identity drift) is recorded beside the preserved payload so the operator can
+    see it; the CONFIRMED facts themselves are untouched.
+    """
+    stop = _terminal_stop(incoming)
+    if stop is None:
+        return None
+    annotation: dict[str, Any] = {
+        "kind": stop.kind,
+        "state": incoming.get("state"),
+        "reason": stop.reason,
+    }
+    for key in ("detail", "chain_id", "observed_chain_id"):
+        value = incoming.get(key)
+        if value is not None:
+            annotation[key] = value
+    return annotation
+
+
+
 def action_view(
     decision: ActionDecision, state: str | None = None, reason: str | None = None
 ) -> str:
@@ -659,6 +687,13 @@ def decide_write(
             if _incoming_generation_older(existing, incoming):
                 return WriteDecision(NOOP, dict(existing))
             return WriteDecision("APPLY", _merge_remine(existing, incoming))
+        annotation = _operator_review_annotation(incoming)
+        if annotation is not None:
+            # The stop is persisted visibly beside the untouched payload; the
+            # CONFIRMED write-once guarantee still holds.
+            annotated = dict(existing)
+            annotated[OPERATOR_REVIEW_KEY] = annotation
+            return WriteDecision("APPLY", annotated)
         # Anything not in the exception table is a NO-OP against a confirmation.
         return WriteDecision(NOOP, dict(existing))
 
