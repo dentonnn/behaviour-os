@@ -305,6 +305,22 @@ delivered for Denton's review (`02-concept-revision-v1.md`).
   findings demand. All existing regressions (633 pytest / forge) must stay
   green.
 
+- **D34 — the replay-guidance ruling (coordinator, 2026-11-20).** The
+  replay contract governs the recorded OUTCOME: a same-ID settle/claim
+  replay returns the recorded outcome verbatim — idempotency, one
+  consequence, inviolable. Guidance and `recovery_state` are DERIVED
+  views, not recorded payload: every response, including a replayed
+  one, derives its guidance from the CURRENT record state at response
+  time (a later operator-review annotation must surface even in a
+  replay response). A cached stale guidance is a presentation defect,
+  never an idempotency feature. Consistent with the corpus's own
+  distinction (write-once payloads vs derived views) and the r10
+  annotation semantics. Also recorded: the r14 reviewer honestly
+  disclosed inherited prior-reviewer notes (the worktree .venv was not
+  re-cleaned between rounds — coordinator process slip); the review
+  worktree's .venv is now DELETED entirely so every future review
+  bootstraps genuinely fresh.
+
 - **D30 — O1 freshness probe resolved (negative).** Coordinator probe
   2026-11-19 (live `coros_queryDevices` via the Mac's authenticated MCP;
   fixture `queryDevices-20261119.json` in the orchestration workspace,
