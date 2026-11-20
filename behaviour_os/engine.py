@@ -479,6 +479,19 @@ class Engine:
 
         event_view = None
         if event is not None:
+            review = None
+            if event["operation_key"]:
+                action = conn.execute(
+                    "SELECT receipt_json FROM chain_actions WHERE operation_key = ?",
+                    (event["operation_key"],),
+                ).fetchone()
+                if action is not None and action["receipt_json"]:
+                    try:
+                        review = json.loads(action["receipt_json"]).get(
+                            "operator_review"
+                        )
+                    except (TypeError, ValueError):
+                        review = None
             event_view = {
                 "event_id": event["event_id"],
                 "allocation_id": event["allocation_id"],
@@ -493,6 +506,7 @@ class Engine:
                 "reward_id": event["reward_id"],
                 "operation_key": event["operation_key"],
                 "claim_id": event["claim_id"],
+                "operator_review": review,
             }
         return {
             "rule": rule_view,

@@ -776,7 +776,6 @@ class AnvilChainPort:
             return "RPC_UNAVAILABLE"
         return None
 
-
     def _deposit_log(self, round_nonce: int) -> dict[str, Any] | None:
         topic = "0x" + keccak(
             text="RoundDeposited(uint256,address,uint256,uint256)"
@@ -1223,7 +1222,6 @@ class AnvilChainPort:
         ):
             return ("MISMATCH", "WRONG_CHAIN_ID", None)
         return None
-
 
     def _finalize(
         self, result: dict[str, Any], receipt: dict[str, Any]
