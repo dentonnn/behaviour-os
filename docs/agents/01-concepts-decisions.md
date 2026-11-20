@@ -317,9 +317,24 @@ delivered for Denton's review (`02-concept-revision-v1.md`).
   distinction (write-once payloads vs derived views) and the r10
   annotation semantics. Also recorded: the r14 reviewer honestly
   disclosed inherited prior-reviewer notes (the worktree .venv was not
-  re-cleaned between rounds — coordinator process slip); the review
-  worktree's .venv is now DELETED entirely so every future review
-  bootstraps genuinely fresh.
+- **D35 — ticket 06 Gate B reached (2026-11-20).** Review arc r1–r16: 27
+  findings on scattered code over six rounds → D31 suspension → D33
+  Option A (the consolidation) → the completed decision core (r7 found
+  the entry-point gap; r8 closed it with a mechanical grep gate) →
+  identity class closed via the bound-identity snapshot primitive
+  (r9–r10) → operator-review annotations preserving write-once payloads
+  (r10) → surfaces reconciled one seam at a time (r11–r15) → D34
+  replay ruling → the claim replay closed (r15). Final verdict:
+  cross-runtime reviewer (Linux OpenCode GLM 5.3 — the freshness
+  requirement is structurally unsatisfiable on a long-lived review
+  runtime whose session state becomes prior exposure; codex reviewers
+  honestly BLOCKED themselves on it twice, and the final verdict went
+  to a genuinely unexposed reviewer in a clean detached worktree at
+  fc5fbcf): Technical PASS / Product PASS, all probes clean with
+  self-generated evidence, RED re-verified in a throwaway worktree,
+  zero adaptations, suites 1045 pytest + forge 23 twice consecutively,
+  decision ready to integrate. Candidate `fc5fbcf` on
+  `ticket/06-local-chain-recovery` holds for Denton's merge word.
 
 - **D30 — O1 freshness probe resolved (negative).** Coordinator probe
   2026-11-19 (live `coros_queryDevices` via the Mac's authenticated MCP;
