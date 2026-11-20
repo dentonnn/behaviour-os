@@ -311,7 +311,9 @@ def test_live_before_vault_ordering_window(surface, variant):
 
 def test_bound_identity_snapshot_sees_a_switch_between_live_and_vault():
     port = static_port()
-    port.rpc = _VaultReadSwitchRpc(receipt=_remine_receipt())
+    port.rpc = _VaultReadSwitchRpc(
+        receipt=_remine_receipt(), switch_on_vault_read=1
+    )
 
     snapshot = port.bound_identity_snapshot()
 

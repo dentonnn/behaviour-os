@@ -7,6 +7,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from dataclasses import dataclass
 from datetime import datetime, UTC
 from pathlib import Path
 from typing import Any, Callable
@@ -242,6 +243,22 @@ def _selector(name: str, input_types: tuple[str, ...]) -> bytes:
 
 def _call_data(name: str, input_types: tuple[str, ...], values: tuple[Any, ...]) -> str:
     return "0x" + (_selector(name, input_types) + abi_encode(input_types, values)).hex()
+
+
+@dataclass(frozen=True)
+class BoundIdentity:
+    """One captured, consistency-re-verified chain identity token.
+
+    ``chain_id`` is set only when the live chain and the vault's immutable
+    ``chainId()`` agreed across the whole capture. A switch observed between the
+    reads leaves ``problem``/``reason`` typed instead.
+    """
+
+    chain_id: int | None = None
+    live_chain_id: int | None = None
+    vault_chain_id: int | None = None
+    problem: str | None = None
+    reason: str | None = None
 
 
 class AnvilChainPort:
@@ -689,18 +706,66 @@ class AnvilChainPort:
         except Exception:
             return None
 
+    def _live_chain_id(self) -> tuple[int | None, bool]:
+        try:
+            return _hex_value(self.rpc.call("eth_chainId")), False
+        except AnvilRpcError:
+            return None, True
+
+    def bound_identity_snapshot(
+        self, expected_chain_id: int | str | None = None
+    ) -> BoundIdentity:
+        """The one identity read primitive for every decision site.
+
+        The vault's immutable ``chainId()`` is read first and the live chain ID
+        second, so a switch in the ordering window between them is visible: the
+        immutable vault identity still answers the earlier chain while the live
+        chain already reports the new one. The two values form one captured
+        token; consistency and expected-identity checks stay in the core's
+        send-identity rule, and are re-verified as a single consistency check.
+        Callers describe the returned token, never their own reads.
+        """
+        vault_chain = self._vault_chain_id()
+        live_chain, live_failed = self._live_chain_id()
+        if live_failed or live_chain is None:
+            return BoundIdentity(
+                live_chain_id=live_chain,
+                vault_chain_id=vault_chain,
+                problem="UNCERTAIN",
+                reason="RPC_UNAVAILABLE",
+            )
+        state, reason, chain_id = core.decide_send_identity(
+            core.SendIdentityEvidence(
+                live_chain_id=live_chain,
+                vault_chain_id=vault_chain,
+                expected_chain_id=expected_chain_id,
+            )
+        )
+        if state == "OK":
+            return BoundIdentity(
+                chain_id=chain_id,
+                live_chain_id=live_chain,
+                vault_chain_id=vault_chain,
+            )
+        return BoundIdentity(
+            live_chain_id=live_chain,
+            vault_chain_id=vault_chain,
+            problem=state,
+            reason=reason,
+        )
+
     def _identity_mismatch(self) -> str | None:
         try:
             code = self.rpc.call("eth_getCode", [self.vault, "latest"])
             if code in (None, "0x", "0x0"):
                 return "VAULT_IDENTITY_MISMATCH"
-            expected = self._vault_chain_id()
-            if expected is None:
-                # Identity verification is positive: an unavailable vault
-                # chainId() is never replaced by an assumed default.
-                return "VAULT_IDENTITY_UNAVAILABLE"
-            if _hex_value(self.rpc.call("eth_chainId")) != expected:
-                return "WRONG_CHAIN_ID"
+            identity = self.bound_identity_snapshot()
+            if identity.problem is not None:
+                if identity.reason == "WRONG_CHAIN_ID":
+                    return "WRONG_CHAIN_ID"
+                if identity.reason == "IDENTITY_UNAVAILABLE":
+                    return "VAULT_IDENTITY_UNAVAILABLE"
+                return "RPC_UNAVAILABLE"
             if self._view("depositor").lower() != self._depositor.lower():
                 return "VAULT_IDENTITY_MISMATCH"
             if self._view("payee").lower() != self._payee.lower():
@@ -710,6 +775,7 @@ class AnvilChainPort:
         except AnvilRpcError:
             return "RPC_UNAVAILABLE"
         return None
+
 
     def _deposit_log(self, round_nonce: int) -> dict[str, Any] | None:
         topic = "0x" + keccak(
@@ -959,12 +1025,12 @@ class AnvilChainPort:
         logs = self._vault_logs(receipt)
         stored_chain = result.get("chain_id")
         if stored_chain is None:
-            stored_chain = self._vault_chain_id()
-        expected_chain = (
-            str(stored_chain)
-            if stored_chain is not None
-            else str(_hex_value(self.rpc.call("eth_chainId")))
-        )
+            identity = self.bound_identity_snapshot()
+            if identity.problem is not None:
+                return "CHAIN_ID_MISMATCH", {"detail": identity.reason}
+            expected_chain = str(identity.chain_id)
+        else:
+            expected_chain = str(stored_chain)
         if kind == "SETTLE":
             topic1 = "0x" + int(result["round_nonce"]).to_bytes(32, "big").hex()
             matching = [
@@ -1092,27 +1158,10 @@ class AnvilChainPort:
         pass-by-omission. The returned chain ID is the identity the caller
         signs; no second read may replace it.
         """
-        try:
-            current_chain = _hex_value(self.rpc.call("eth_chainId"))
-            live_failed = False
-        except AnvilRpcError:
-            current_chain = None
-            live_failed = True
-        vault_chain = self._vault_chain_id()
-        decision = core.decide_action(
-            core.ActionEvidence(
-                send_identity=core.SendIdentityEvidence(
-                    live_chain_id=current_chain,
-                    vault_chain_id=vault_chain,
-                    expected_chain_id=expected_chain_id,
-                    live_check_failed=live_failed,
-                )
-            )
-        )
-        verified_chain = (decision.payload or {}).get("chain_id")
-        if decision.kind == "OK":
-            return None, verified_chain
-        return (decision.kind, decision.reason, None), None
+        identity = self.bound_identity_snapshot(expected_chain_id)
+        if identity.problem is None:
+            return None, identity.chain_id
+        return (identity.problem, identity.reason, None), None
 
     def _pre_send_identity_problem(
         self, expected_chain_id: int | str | None = None
@@ -1130,28 +1179,21 @@ class AnvilChainPort:
         """Return a terminal identity problem, or None when identity is intact.
 
         The stored chain ID is immutable: a mismatch never overwrites it. The
-        vault's immutable chainId() is checked alongside the live chain ID so a
-        switch between them stops the action for operator review.
+        token is captured once for this decision, and describes both the live
+        chain and the vault's immutable chainId().
         """
-        try:
-            current_chain = _hex_value(self.rpc.call("eth_chainId"))
-        except AnvilRpcError as exc:
-            return ("UNCERTAIN", "RPC_UNAVAILABLE", str(exc))
-        # Positive verification: the vault's immutable chainId() must be
-        # available. A suppressed RPC failure returning None is a typed stop,
-        # never a pass-by-omission.
-        vault_chain = self._vault_chain_id()
-        if vault_chain is None:
-            return ("UNCERTAIN", "IDENTITY_UNAVAILABLE", None)
+        identity = self.bound_identity_snapshot()
+        if identity.problem is not None:
+            return (identity.problem, identity.reason, None)
         stored_chain = result.get("chain_id")
         if stored_chain is None:
-            expected_chain = vault_chain
-            result["chain_id"] = str(expected_chain)
-        else:
+            result["chain_id"] = str(identity.chain_id)
+            return None
+        try:
             expected_chain = int(stored_chain)
-        if expected_chain != vault_chain:
+        except (TypeError, ValueError):
             return ("MISMATCH", "WRONG_CHAIN_ID", None)
-        if current_chain != expected_chain:
+        if expected_chain != identity.chain_id:
             return ("MISMATCH", "WRONG_CHAIN_ID", None)
         return None
 
@@ -1161,29 +1203,27 @@ class AnvilChainPort:
         """Verify at the decision point that the gathered identity still holds.
 
         The chain identity captured before the gather is the value the evidence
-        describes. If the live chain or the vault's immutable chainId() has
-        drifted, the evidence is not consistent and the decision fails closed.
+        describes. The decision-point token re-reads the live identity after the
+        vault read, so a switch in either ordering window is a typed stop. If
+        the token has drifted, the evidence is not consistent and the decision
+        fails closed.
         """
         if verified_chain_id is None:
             return ("UNCERTAIN", "IDENTITY_UNAVAILABLE", None)
-        try:
-            current_chain = _hex_value(self.rpc.call("eth_chainId"))
-        except AnvilRpcError as exc:
-            return ("UNCERTAIN", "RPC_UNAVAILABLE", str(exc))
-        vault_chain = self._vault_chain_id()
-        if vault_chain is None:
-            return ("UNCERTAIN", "IDENTITY_UNAVAILABLE", None)
+        identity = self.bound_identity_snapshot()
+        if identity.problem is not None:
+            return (identity.problem, identity.reason, None)
         try:
             stored_chain = int(record.get("chain_id"))
         except (TypeError, ValueError):
             return ("MISMATCH", "WRONG_CHAIN_ID", None)
         if (
             stored_chain != verified_chain_id
-            or vault_chain != verified_chain_id
-            or current_chain != verified_chain_id
+            or identity.chain_id != verified_chain_id
         ):
             return ("MISMATCH", "WRONG_CHAIN_ID", None)
         return None
+
 
     def _finalize(
         self, result: dict[str, Any], receipt: dict[str, Any]
