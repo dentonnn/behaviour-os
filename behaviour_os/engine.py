@@ -11,6 +11,7 @@ from typing import Any
 from behaviour_os.errors import CorosUnavailable, DomainError, OperationalBlocker
 from behaviour_os.models import ObservationInput
 from behaviour_os.recovery_core import (
+    OPERATOR_REVIEW_KEY,
     ActionEvidence,
     action_guidance,
     action_view,
@@ -488,7 +489,7 @@ class Engine:
                 if action is not None and action["receipt_json"]:
                     try:
                         review = json.loads(action["receipt_json"]).get(
-                            "operator_review"
+                            OPERATOR_REVIEW_KEY
                         )
                     except (TypeError, ValueError):
                         review = None
@@ -506,7 +507,7 @@ class Engine:
                 "reward_id": event["reward_id"],
                 "operation_key": event["operation_key"],
                 "claim_id": event["claim_id"],
-                "operator_review": review,
+                OPERATOR_REVIEW_KEY: review,
             }
         return {
             "rule": rule_view,
@@ -1409,7 +1410,9 @@ class Engine:
         intent = json.loads(row["intent_json"])
         raw = json.loads(row["receipt_json"]) if row["receipt_json"] else {}
         receipt = raw.get("receipt") if isinstance(raw, dict) else None
-        review = raw.get("operator_review") if isinstance(raw, dict) else None
+        review = (
+            raw.get(OPERATOR_REVIEW_KEY) if isinstance(raw, dict) else None
+        )
         return {
             "operation_key": row["operation_key"],
             "kind": row["kind"],
@@ -1433,7 +1436,7 @@ class Engine:
             "confirmations": raw.get("confirmations"),
             "superseded_tx_hashes": raw.get("superseded_tx_hashes", []),
             "receipt": receipt,
-            "operator_review": raw.get("operator_review"),
+            OPERATOR_REVIEW_KEY: raw.get(OPERATOR_REVIEW_KEY),
         }
 
     def _claim_reason_and_state(self, conn, row) -> tuple[str | None, str]:
@@ -1755,7 +1758,7 @@ class Engine:
                 loaded = {}
             if isinstance(loaded, dict):
                 raw = loaded
-        if raw.get("operator_review") is not None:
+        if raw.get(OPERATOR_REVIEW_KEY) is not None:
             recovery_state = "OPERATOR_REVIEW"
         return {
             "claim_id": row["claim_id"],
@@ -1774,7 +1777,7 @@ class Engine:
             "confirmations": raw.get("confirmations"),
             "superseded_tx_hashes": raw.get("superseded_tx_hashes", []),
             "receipt": raw.get("receipt"),
-            "operator_review": raw.get("operator_review"),
+            OPERATOR_REVIEW_KEY: raw.get(OPERATOR_REVIEW_KEY),
             "kind": row["kind"]
             or (
                 "REWARD"
@@ -2001,8 +2004,8 @@ class Engine:
                     status.get("block_hash") == stored.get("block_hash")
                     and status.get("tx_hash") == action["tx_hash"]
                 )
-                same_review = status.get("operator_review") == stored.get(
-                    "operator_review"
+                same_review = status.get(OPERATOR_REVIEW_KEY) == stored.get(
+                    OPERATOR_REVIEW_KEY
                 )
                 if same_state and same_position and same_review:
                     continue
