@@ -2214,7 +2214,6 @@ class AnvilChainPort:
         """
         with self._state_lock:
             incoming = dict(result)
-            incoming.pop("_reorg_restore", None)
             existing = self._stored_confirmation(incoming)
             if existing is None:
                 existing = self._actions.get(incoming.get("operation_key"))
