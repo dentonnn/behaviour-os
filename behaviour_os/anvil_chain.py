@@ -63,8 +63,6 @@ _OUTCOME_CODES = {"HIT": 1, "MISS": 2, "VOID": 3}
 _OUTCOME_NAMES = {1: "HIT", 2: "MISS", 3: "VOID"}
 _IN_FLIGHT_STATES = core.IN_FLIGHT_STATES
 _REORG_PENDING = core.REORG_PENDING_STATE
-_REORG_REVERTED = core.REORG_REVERTED_STATE
-_REORG_LOST = core.REORG_LOST_STATE
 _LOGICAL_ID_FIELDS = {
     "SETTLE": "round_nonce",
     "CLAIM": "claim_id",
@@ -1853,12 +1851,6 @@ class AnvilChainPort:
             record["_reorg_restore"] = True
         return record
 
-    def _reorg_horizon_expired(self, action: dict[str, Any]) -> bool:
-        since = action.get("reorg_pending_since")
-        if since is None:
-            return False
-        return time.time() - float(since) >= float(self.reorg_recovery_horizon)
-
     def _serialized_region(self, operation_key: str):
         """One serialized region per logical ID around guard, send and register.
 
@@ -2033,7 +2025,7 @@ class AnvilChainPort:
                 # Clause 5: the send decision re-reads live receipt and nonce
                 # state inside this serialized region, at the moment of the
                 # decision.
-                decision_receipt, decision_nonce, decision_stored = (
+                decision_receipt, decision_nonce, _decision_stored = (
                     self._refresh_decision_inputs(current)
                 )
                 if decision_receipt is not None:
