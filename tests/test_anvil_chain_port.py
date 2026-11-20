@@ -135,7 +135,7 @@ def test_void_settlement_credits_refund_claim(port):
     assert port.accounting()["unallocated_pot_wei"] == "0"
 
 
-def test_unknown_round_and_repeated_settlement_fail_without_value_movement(port):
+def test_unknown_round_fails_and_repeated_settlement_returns_first_result(port):
     unknown = port.settle("settle:99", 99, "HIT")
     assert unknown["state"] == "FAILED"
     assert unknown["reason"] == "UNKNOWN_ROUND"
@@ -145,6 +145,27 @@ def test_unknown_round_and_repeated_settlement_fail_without_value_movement(port)
     assert first["state"] == "CONFIRMED"
 
     repeated = port.settle("settle:1-again", 1, "MISS")
+    assert repeated == first
+    assert repeated["state"] == "CONFIRMED"
+    assert repeated["tx_hash"] == first["tx_hash"]
+    assert port.pot_wei() == "100"
+
+
+def test_settlement_stop_is_reported_when_no_action_was_recorded(port, chain_env):
+    url, _, _ = chain_env
+    port.send_deposit(1, 100)
+    first = port.settle("settle:1", 1, "MISS")
+    assert first["state"] == "CONFIRMED"
+
+    fresh = AnvilChainPort(
+        rpc_url=url,
+        vault=port.vault,
+        depositor_key=ANVIL_ACCOUNTS[0][1],
+        settler_key=ANVIL_ACCOUNTS[1][1],
+        payee=ANVIL_ACCOUNTS[0][0],
+        abi=port.abi,
+    )
+    repeated = fresh.settle("settle:fresh", 1, "MISS")
     assert repeated["state"] == "FAILED"
     assert repeated["reason"] == "ALREADY_SETTLED"
     assert port.pot_wei() == "100"
@@ -163,7 +184,7 @@ def test_claim_rejects_a_wrong_payee_before_sending(port):
     assert port.accounting()["outstanding_claims_wei"] == "100"
 
 
-def test_claim_moves_exact_wei_to_the_fixed_payee_and_repeats_are_empty(
+def test_claim_moves_exact_wei_to_the_fixed_payee_and_replays_confirm(
     port, chain_env
 ):
     url, _, _ = chain_env
@@ -180,8 +201,22 @@ def test_claim_moves_exact_wei_to_the_fixed_payee_and_repeats_are_empty(
     assert port.accounting()["outstanding_claims_wei"] == "0"
 
     repeated = port.claim("claim:1-again", settled["claim_id"], payee)
-    assert repeated["state"] == "FAILED"
-    assert repeated["reason"] == "NO_OUTSTANDING_CLAIM"
+    assert repeated == claimed
+    assert repeated["state"] == "CONFIRMED"
+    assert repeated["tx_hash"] == claimed["tx_hash"]
+    assert _balance(url, payee) - before == 1_000_000_000_000_000_003
+
+    fresh = AnvilChainPort(
+        rpc_url=url,
+        vault=port.vault,
+        depositor_key=ANVIL_ACCOUNTS[0][1],
+        settler_key=ANVIL_ACCOUNTS[1][1],
+        payee=ANVIL_ACCOUNTS[0][0],
+        abi=port.abi,
+    )
+    empty = fresh.claim("claim:fresh", settled["claim_id"], payee)
+    assert empty["state"] == "FAILED"
+    assert empty["reason"] == "NO_OUTSTANDING_CLAIM"
     assert _balance(url, payee) - before == 1_000_000_000_000_000_003
 
 
@@ -321,6 +356,90 @@ def test_settlement_verifies_vault_identity_before_sending(chain_env):
     assert result["reason"] == "VAULT_IDENTITY_MISMATCH"
 
 
+def test_reward_allocation_is_bounded_replay_safe_and_claimable(port, chain_env):
+    url, _, _ = chain_env
+    payee = port.identity()["payee"]
+    _await_receipt(url, port.send_deposit(1, 5))
+    settled = port.settle("settle:1", 1, "MISS")
+    assert settled["state"] == "CONFIRMED"
+    assert port.pot_wei() == "5"
+
+    first = port.allocate_reward("reward:first", 1, 2)
+    assert first["state"] == "CONFIRMED"
+    assert first["claim_id"] == "claim:reward:1:2"
+    assert first["claim_amount_wei"] == "2"
+    assert first["pot_wei"] == "3"
+    assert port.accounting()["outstanding_claims_wei"] == "2"
+
+    replay = port.allocate_reward("reward:first", 1, 2)
+    assert replay == first
+    assert port.pot_wei() == "3"
+
+    overdraw = port.allocate_reward("reward:second", 2, 4)
+    assert overdraw["state"] == "FAILED"
+    assert overdraw["reason"] == "REWARD_EXCEEDS_POT"
+    assert port.pot_wei() == "3"
+    assert port.accounting()["outstanding_claims_wei"] == "2"
+
+    before = _balance(url, payee)
+    claimed = port.claim("claim:reward", first["claim_id"], payee)
+    assert claimed["state"] == "CONFIRMED"
+    assert claimed["amount_wei"] == "2"
+    assert _balance(url, payee) - before == 2
+    assert port.accounting()["outstanding_claims_wei"] == "0"
+    assert port.accounting()["unallocated_pot_wei"] == "3"
+
+
+def test_reward_replay_under_a_second_operation_key_returns_the_first_result(
+    port, chain_env
+):
+    url, _, _ = chain_env
+    _await_receipt(url, port.send_deposit(1, 5))
+    settled = port.settle("settle:1", 1, "MISS")
+    assert settled["state"] == "CONFIRMED"
+    assert port.pot_wei() == "5"
+
+    first = port.allocate_reward("reward:first", 1, 2)
+    assert first["state"] == "CONFIRMED"
+    assert first["tx_hash"]
+
+    replay = port.allocate_reward("reward:second-key", 1, 2)
+    assert replay == first
+    assert replay["tx_hash"] == first["tx_hash"]
+    assert port.pot_wei() == "3"
+    assert port.accounting()["outstanding_claims_wei"] == "2"
+
+
+def test_in_flight_reward_replay_under_a_second_key_does_not_send_again(
+    port, chain_env
+):
+    url, _, _ = chain_env
+    _await_receipt(url, port.send_deposit(1, 5))
+    settled = port.settle("settle:1", 1, "MISS")
+    assert settled["state"] == "CONFIRMED"
+
+    settler = ANVIL_ACCOUNTS[1][0]
+    nonce_before = _nonce(url, settler)
+    rpc_call(url, "evm_setAutomine", [False])
+    try:
+        first = port.allocate_reward("reward:first", 1, 2)
+        replay = port.allocate_reward("reward:second-key", 1, 2)
+        assert first["state"] == "UNCERTAIN"
+        assert first["tx_hash"]
+        assert replay["state"] == "UNCERTAIN"
+        assert replay["tx_hash"] == first["tx_hash"], (
+            "replaying an unmined reward ID under another key sent another "
+            "transaction"
+        )
+    finally:
+        rpc_call(url, "evm_setAutomine", [True])
+    rpc_call(url, "evm_mine", [])
+
+    _await_receipt(url, first["tx_hash"])
+    assert _nonce(url, settler) == nonce_before + 1
+    assert port.pot_wei() == "3"
+
+
 def test_unsolicited_funds_are_surplus_not_entitlement(port):
     port.send_value(1_500)
 
@@ -328,3 +447,62 @@ def test_unsolicited_funds_are_surplus_not_entitlement(port):
     assert accounting["surplus_wei"] == "1500"
     assert accounting["unallocated_pot_wei"] == "0"
     assert accounting["outstanding_claims_wei"] == "0"
+
+
+def test_in_flight_settle_replay_under_a_second_key_does_not_send_again(
+    port, chain_env
+):
+    url, _, _ = chain_env
+    _await_receipt(url, port.send_deposit(1, 5))
+
+    settler = ANVIL_ACCOUNTS[1][0]
+    nonce_before = _nonce(url, settler)
+    rpc_call(url, "evm_setAutomine", [False])
+    try:
+        first = port.settle("settle:first", 1, "MISS")
+        replay = port.settle("settle:second-key", 1, "MISS")
+        assert first["state"] == "UNCERTAIN"
+        assert first["tx_hash"]
+        assert replay["state"] == "UNCERTAIN"
+        assert replay["tx_hash"] == first["tx_hash"], (
+            "replaying an unmined round nonce under another key sent another "
+            "transaction"
+        )
+    finally:
+        rpc_call(url, "evm_setAutomine", [True])
+    rpc_call(url, "evm_mine", [])
+
+    _await_receipt(url, first["tx_hash"])
+    assert _nonce(url, settler) == nonce_before + 1
+    assert port.pot_wei() == "5"
+
+
+def test_in_flight_claim_replay_under_a_second_key_does_not_send_again(
+    port, chain_env
+):
+    url, _, _ = chain_env
+    payee = port.identity()["payee"]
+    _await_receipt(url, port.send_deposit(1, 5))
+    settled = port.settle("settle:1", 1, "HIT")
+    assert settled["state"] == "CONFIRMED"
+
+    claimer = ANVIL_ACCOUNTS[2][0]
+    nonce_before = _nonce(url, claimer)
+    rpc_call(url, "evm_setAutomine", [False])
+    try:
+        first = port.claim("claim:first", settled["claim_id"], payee)
+        replay = port.claim("claim:second-key", settled["claim_id"], payee)
+        assert first["state"] == "UNCERTAIN"
+        assert first["tx_hash"]
+        assert replay["state"] == "UNCERTAIN"
+        assert replay["tx_hash"] == first["tx_hash"], (
+            "replaying an unmined claim ID under another key sent another "
+            "transaction"
+        )
+    finally:
+        rpc_call(url, "evm_setAutomine", [True])
+    rpc_call(url, "evm_mine", [])
+
+    _await_receipt(url, first["tx_hash"])
+    assert _nonce(url, claimer) == nonce_before + 1
+    assert port.accounting()["outstanding_claims_wei"] == "0"

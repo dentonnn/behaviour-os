@@ -56,7 +56,13 @@ contract BehaviourVault is ReentrancyGuard {
         address indexed payee,
         uint256 chainId
     );
-    event RewardAllocated(uint256 indexed rewardId, uint256 amount, address indexed payee);
+    event RewardAllocated(
+        uint256 indexed rewardId,
+        uint256 amount,
+        uint256 potAfter,
+        address indexed payee,
+        uint256 chainId
+    );
     event ClaimWithdrawn(address indexed account, address indexed recipient, uint256 amount);
     event SurplusReceived(address indexed sender, uint256 amount);
 
@@ -163,7 +169,7 @@ contract BehaviourVault is ReentrancyGuard {
         unallocatedPot -= amount;
         claimable[payee] += amount;
         totalOutstandingClaims += amount;
-        emit RewardAllocated(rewardId, amount, payee);
+        emit RewardAllocated(rewardId, amount, unallocatedPot, payee, chainId);
     }
 
     /// @notice Accepts unsolicited funds. They are not entitlement and are reported

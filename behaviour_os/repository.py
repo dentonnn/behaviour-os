@@ -108,6 +108,38 @@ CREATE TABLE IF NOT EXISTS claims (
     state TEXT NOT NULL,
     operation_key TEXT,
     tx_hash TEXT,
+    kind TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS reward_rules (
+    version TEXT PRIMARY KEY,
+    milestone_days INTEGER NOT NULL,
+    numerator INTEGER NOT NULL,
+    denominator INTEGER NOT NULL CHECK (denominator > 0),
+    cadence TEXT NOT NULL,
+    effective_date TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS reward_events (
+    event_id TEXT PRIMARY KEY,
+    allocation_id TEXT UNIQUE,
+    local_date TEXT NOT NULL,
+    rule_version TEXT NOT NULL,
+    outcome TEXT NOT NULL,
+    streak_after INTEGER NOT NULL,
+    milestone_days INTEGER NOT NULL,
+    numerator INTEGER NOT NULL,
+    denominator INTEGER NOT NULL,
+    pot_at_allocation_wei TEXT,
+    amount_wei TEXT NOT NULL DEFAULT '0',
+    state TEXT NOT NULL,
+    reason TEXT,
+    reward_id INTEGER,
+    operation_key TEXT,
+    claim_id TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -151,6 +183,11 @@ class SQLiteRepository:
             }
             if "freshness" not in columns:
                 conn.execute("ALTER TABLE observations ADD COLUMN freshness TEXT")
+            claim_columns = {
+                row[1] for row in conn.execute("PRAGMA table_info(claims)")
+            }
+            if "kind" not in claim_columns:
+                conn.execute("ALTER TABLE claims ADD COLUMN kind TEXT")
             conn.commit()
         except sqlite3.Error as exc:
             raise OperationalBlocker(

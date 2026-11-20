@@ -108,8 +108,10 @@ class FakeChainPort:
             "deposits": {},
             "actions": {},
             "claims": {},
+            "reward_allocations": {},
             "pot_wei": "0",
             "settlement_mode": "confirmed",
+            "reward_mode": "confirmed",
             "claim_mode": "confirmed",
         }
 
@@ -181,12 +183,19 @@ class FakeChainPort:
             return {"state": "MISSING", "round_nonce": int(round_nonce)}
         return dict(record)
 
-    def set_mode(self, settlement: str | None = None, claim: str | None = None) -> None:
+    def set_mode(
+        self,
+        settlement: str | None = None,
+        claim: str | None = None,
+        reward: str | None = None,
+    ) -> None:
         self._reload()
         if settlement is not None:
             self._state["settlement_mode"] = settlement
         if claim is not None:
             self._state["claim_mode"] = claim
+        if reward is not None:
+            self._state["reward_mode"] = reward
         self._save()
 
     def _prior_settlement(self, round_nonce: int) -> dict[str, Any] | None:
@@ -267,6 +276,70 @@ class FakeChainPort:
                 pot = int(self._state.get("pot_wei", "0")) + amount
                 self._state["pot_wei"] = str(pot)
                 result["pot_wei"] = str(pot)
+        self._state["actions"][operation_key] = result
+        self._save()
+        return dict(result)
+
+    def allocate_reward(
+        self,
+        operation_key: str,
+        reward_id: int,
+        amount_wei: int,
+        at: datetime | None = None,
+    ) -> dict[str, Any]:
+        self._reload()
+        existing = self._state["actions"].get(operation_key)
+        if existing is not None and existing.get("state") in self._CONFIRMED_STATES:
+            return dict(existing)
+
+        amount_wei = int(amount_wei)
+        reward_key = str(int(reward_id))
+        result: dict[str, Any] = {
+            "kind": "REWARD",
+            "operation_key": operation_key,
+            "reward_id": int(reward_id),
+            "amount_wei": str(amount_wei),
+        }
+        mode = self._state.get("reward_mode", "confirmed")
+        allocations = self._state.setdefault("reward_allocations", {})
+        pot = int(self._state.get("pot_wei", "0"))
+        if mode == "failed":
+            result.update({"state": "FAILED", "reason": "REVERTED"})
+        elif mode == "uncertain":
+            result.update({"state": "UNCERTAIN", "reason": "NO_RECEIPT"})
+        elif amount_wei <= 0:
+            result.update({"state": "FAILED", "reason": "ZERO_REWARD"})
+        elif reward_key in allocations:
+            result.update(
+                {"state": "FAILED", "reason": "REWARD_ALREADY_ALLOCATED"}
+            )
+        elif amount_wei > pot:
+            result.update({"state": "FAILED", "reason": "REWARD_EXCEEDS_POT"})
+        else:
+            claim_id = f"claim:reward:{reward_id}:{amount_wei}"
+            pot -= amount_wei
+            self._state["pot_wei"] = str(pot)
+            allocations[reward_key] = {
+                "reward_id": int(reward_id),
+                "amount_wei": str(amount_wei),
+                "claim_id": claim_id,
+            }
+            self._state["claims"][claim_id] = {
+                "claim_id": claim_id,
+                "round_nonce": None,
+                "payee": self._state["identity"]["payee"],
+                "amount_wei": str(amount_wei),
+                "state": "OUTSTANDING",
+            }
+            result.update(
+                {
+                    "state": "CONFIRMED",
+                    "confirmed_at": utc_iso(at) if at is not None else None,
+                    "claim_id": claim_id,
+                    "claim_amount_wei": str(amount_wei),
+                    "pot_wei": str(pot),
+                }
+            )
         self._state["actions"][operation_key] = result
         self._save()
         return dict(result)
