@@ -11,8 +11,11 @@ from typing import Any
 from behaviour_os.errors import CorosUnavailable, DomainError, OperationalBlocker
 from behaviour_os.models import ObservationInput
 from behaviour_os.recovery_core import (
-    RETRYABLE_REASONS,
-    recovery_state as _recovery_state,
+    ActionEvidence,
+    action_guidance,
+    action_view,
+    decide_action,
+    is_operator_stop,
 )
 from behaviour_os.repository import SQLiteRepository
 from behaviour_os.timeutil import (
@@ -73,6 +76,14 @@ _OPERATION_LOCKS_GUARD = threading.Lock()
 def _operation_lock(path: str, operation_key: str) -> threading.Lock:
     with _OPERATION_LOCKS_GUARD:
         return _OPERATION_LOCKS.setdefault((path, operation_key), threading.Lock())
+
+
+def _recovery_state(state: str, reason: str | None) -> str:
+    """Present the core's decision as the recovery-state vocabulary."""
+    decision = decide_action(
+        ActionEvidence(stored={"state": state, "reason": reason})
+    )
+    return action_view(decision, state, reason)
 
 
 def _require_positive_int(value: Any, code: str, field: str) -> int:
@@ -1613,21 +1624,10 @@ class Engine:
     def _settlement_next_action(settlement: dict[str, Any] | None) -> str:
         state = (settlement or {}).get("state")
         reason = (settlement or {}).get("reason")
-        if state == "CONFIRMED":
-            return "Settlement is confirmed; claim outstanding credits."
-        if state == "MISMATCH":
-            return (
-                "Operator review required: the on-chain outcome differs from the "
-                "frozen intent. Automated settlement is stopped; inspect the round "
-                "and decide the correction before retrying."
-            )
-        if reason == "GAS_UNFUNDED":
-            return "Retry after funding the local settler account with gas."
-        if reason == "TRANSFER_REVERTED":
-            return "The claim transfer failed; the entitlement is preserved and retry is safe."
-        if state == "FAILED":
-            return "Settlement failed; retry the same frozen intent after fixing the chain or RPC."
-        return "Settlement is pending reconciliation; retry with the same intent."
+        decision = decide_action(
+            ActionEvidence(stored={"state": state or "PENDING", "reason": reason})
+        )
+        return action_guidance(decision, surface="settlement")
 
     def _settlement_response(self, conn, day: date, evaluation) -> dict[str, Any]:
         coverage = self._coverage(conn, day)
@@ -1846,25 +1846,29 @@ class Engine:
                 for row in claims
                 if row["state"] != "CONFIRMED"
             ]
-            operator_stops = any(
-                item["recovery_state"] == "OPERATOR_REVIEW" for item in outstanding
-            )
+            decisions = [
+                decide_action(
+                    ActionEvidence(
+                        stored={"state": item["state"], "reason": item["reason"]}
+                    )
+                )
+                for item in outstanding
+            ]
+            if not outstanding:
+                representative = decide_action(
+                    ActionEvidence(stored={"state": "CONFIRMED"})
+                )
+            else:
+                representative = next(
+                    (item for item in decisions if is_operator_stop(item)),
+                    decisions[0],
+                )
             response = {
                 "ok": True,
                 "claims": [self._claim_view(conn, row) for row in claims],
                 "attempted": results,
                 "outstanding": outstanding,
-                "next_action": (
-                    "All claims are confirmed."
-                    if not outstanding
-                    else (
-                        "Operator review required: at least one claim is a typed "
-                        "recovery stop (reorg-reverted/lost or mismatch); it is "
-                        "preserved for inspection and is not retried automatically."
-                        if operator_stops
-                        else "At least one claim remains outstanding; retry claim."
-                    )
-                ),
+                "next_action": action_guidance(representative, surface="claim"),
             }
             self._record_request(conn, request_id, "claim", payload, response)
             return response

@@ -30,6 +30,7 @@ REORG_PENDING = "REORG_PENDING"
 REORG_REVERTED_STOP = "REORG_REVERTED_STOP"
 REORG_LOST_STOP = "REORG_LOST_STOP"
 NOOP = "NOOP"
+APPLY = "APPLY"
 
 # Stored record states (the existing durable vocabulary).
 CONFIRMED = "CONFIRMED"
@@ -76,26 +77,9 @@ _BLOCK_FIELDS = (
 
 
 def recovery_state(state: str, reason: str | None) -> str:
-    """The single view mapping from a stored action state to a recovery state."""
-    if state == CONFIRMED:
-        return CONFIRMED
-    if state == "OUTSTANDING":
-        return "OUTSTANDING"
-    if state == MISMATCH_STATE:
-        return "OPERATOR_REVIEW"
-    if state in ("PENDING", "SUBMITTED"):
-        return "AWAITING_CONFIRMATIONS"
-    if state == REORG_PENDING_STATE:
-        return "AWAITING_RECONCILIATION"
-    if state in (REORG_REVERTED_STATE, REORG_LOST_STATE):
-        return "OPERATOR_REVIEW"
-    if state == "UNCERTAIN":
-        return "AWAITING_RECONCILIATION"
-    if state == "QUEUED":
-        return "QUEUED"
-    if state == "FAILED" and reason in RETRYABLE_REASONS:
-        return "RETRYABLE"
-    return "FAILED"
+    """The view mapping, obtained through the single decision entry point."""
+    decision = decide_action(ActionEvidence(stored={"state": state, "reason": reason}))
+    return action_view(decision, state, reason)
 
 
 @dataclass(frozen=True)
@@ -125,6 +109,108 @@ class ActionDecision:
     @property
     def is_noop(self) -> bool:
         return self.kind == NOOP
+
+
+_OPERATOR_KINDS = (
+    MISMATCH_STOP,
+    REORG_REVERTED_STOP,
+    REORG_LOST_STOP,
+)
+
+
+def is_operator_stop(decision: ActionDecision) -> bool:
+    """Whether a decision is a terminal operator-review stop."""
+    return decision.kind in _OPERATOR_KINDS
+
+
+def _terminal_stop(record: Mapping[str, Any]) -> ActionDecision | None:
+    """The one definition of a terminal stop, shared by every decision path."""
+    state = record.get("state")
+    if state == MISMATCH_STATE:
+        return ActionDecision(MISMATCH_STOP, record.get("reason"), dict(record))
+    if state == REORG_REVERTED_STATE:
+        return ActionDecision(
+            REORG_REVERTED_STOP, record.get("reason"), dict(record)
+        )
+    if state == REORG_LOST_STATE:
+        return ActionDecision(REORG_LOST_STOP, record.get("reason"), dict(record))
+    return None
+
+
+def action_view(
+    decision: ActionDecision, state: str | None = None, reason: str | None = None
+) -> str:
+    """Present a decision as the single recovery-state vocabulary."""
+    if state in ("PENDING", "SUBMITTED"):
+        return "AWAITING_CONFIRMATIONS"
+    if state == "UNCERTAIN":
+        return "AWAITING_RECONCILIATION"
+    if decision.kind == CONFIRM:
+        return CONFIRMED
+    if decision.kind in _OPERATOR_KINDS:
+        return "OPERATOR_REVIEW"
+    if decision.kind == RETRY:
+        return "RETRYABLE"
+    if decision.kind == FAILED:
+        return "FAILED"
+    if decision.kind == REORG_PENDING:
+        return "AWAITING_RECONCILIATION"
+    if decision.kind == UNCERTAIN:
+        return "AWAITING_RECONCILIATION"
+    if decision.kind == PENDING and state not in ("UNCERTAIN",):
+        return "AWAITING_CONFIRMATIONS"
+    if state == "UNCERTAIN":
+        return "AWAITING_RECONCILIATION"
+    if state == CONFIRMED:
+        return CONFIRMED
+    if state == "OUTSTANDING":
+        return "OUTSTANDING"
+    if state == "QUEUED":
+        return "QUEUED"
+    if state in ("PENDING", "SUBMITTED"):
+        return "AWAITING_CONFIRMATIONS"
+    if state == "FAILED" and reason in RETRYABLE_REASONS:
+        return "RETRYABLE"
+    return "FAILED"
+
+
+def action_guidance(decision: ActionDecision, *, surface: str = "settlement") -> str:
+    """Operator guidance derived from the decision, never hand-written per state."""
+    state = (decision.mutation or {}).get("state")
+    if surface == "claim":
+        if decision.kind == CONFIRM or state == CONFIRMED:
+            return "All claims are confirmed."
+        if is_operator_stop(decision):
+            return (
+                "Operator review required: a claim is a typed recovery stop "
+                "preserved for inspection; it is not retried automatically."
+            )
+        return "At least one claim remains outstanding; retry claim."
+    if decision.kind == CONFIRM or state == CONFIRMED:
+        return "Settlement is confirmed; claim outstanding credits."
+    if is_operator_stop(decision):
+        return (
+            "Operator review required: automated settlement is stopped and the "
+            "payload is preserved; inspect the round and decide the correction."
+        )
+    if decision.kind == RETRY:
+        if decision.reason == "GAS_UNFUNDED":
+            return "Retry after funding the local settler account with gas."
+        if decision.reason == "TRANSFER_REVERTED":
+            return (
+                "The claim transfer failed; the entitlement is preserved and "
+                "retry is safe."
+            )
+        return (
+            "Settlement failed; retry the same frozen intent after fixing the "
+            "chain or RPC."
+        )
+    if decision.kind == FAILED:
+        return (
+            "Settlement failed; retry the same frozen intent after fixing the "
+            "chain or RPC."
+        )
+    return "Settlement is pending reconciliation; retry with the same intent."
 
 
 def _norm(value: Any) -> str:
@@ -390,13 +476,32 @@ def _stale_reorg_generation(
 def _incoming_generation_older(
     existing: Mapping[str, Any], incoming: Mapping[str, Any]
 ) -> bool:
+    """Order by full block identity, not block number alone.
+
+    A delayed writer for a superseded identity at the same height is stale too:
+    only the active intent's own re-mine (or an explicit reorg restore) may
+    move the block identity at an unchanged height.
+    """
+    if incoming.get("_reorg_restore"):
+        return False
     existing_gen = _generation(existing)
     incoming_gen = _generation(incoming)
-    return (
-        existing_gen is not None
-        and incoming_gen is not None
-        and incoming_gen < existing_gen
-    )
+    if existing_gen is None or incoming_gen is None:
+        return False
+    if incoming_gen < existing_gen:
+        return True
+    if incoming_gen > existing_gen:
+        return False
+    existing_hash = existing.get("block_hash")
+    incoming_hash = incoming.get("block_hash")
+    if existing_hash and incoming_hash:
+        if _norm(existing_hash) == _norm(incoming_hash):
+            return False
+        # At the same height a different block is only a legitimate re-mine of
+        # the active intent; a delayed writer for a superseded identity is
+        # stale and must not overwrite the newer confirmation.
+        return not _same_intent(existing, incoming)
+    return False
 
 
 def _reorg_event_applies(
@@ -486,8 +591,9 @@ def decide_write(
     ex_state = existing.get("state")
     in_state = incoming.get("state")
 
-    if ex_state in (REORG_REVERTED_STATE, REORG_LOST_STATE):
-        # Operator-review stops are terminal to automated events and timeouts.
+    if _terminal_stop(existing) is not None:
+        # Every terminal stop (reorg-reverted/lost or mismatch) is immutable to
+        # automated events and delayed timeouts; the funnel does not enumerate.
         return WriteDecision(NOOP, dict(existing))
 
     if ex_state == REORG_PENDING_STATE:
@@ -832,60 +938,72 @@ class ActionEvidence:
     decision_nonce_available: bool = True
     replacement_after: float = 30.0
     effect_reconstructable: bool = False
+    existing: Mapping[str, Any] | None = None
+    incoming: Mapping[str, Any] | None = None
+    send_identity: SendIdentityEvidence | None = None
 
 
 def decide_action(evidence: ActionEvidence) -> ActionDecision:
     """One entry point for every action-state decision.
 
     This is the dispatcher the callers (and the matrix) use: the evidence
-    snapshot is complete, so no caller interprets it.
+    snapshot is complete, so no caller interprets it. Write funnels and the
+    send gate enter here too, with their evidence in the same snapshot.
     """
+    if evidence.incoming is not None:
+        write = decide_write(evidence.existing, evidence.incoming, now=evidence.now)
+        return ActionDecision(write.kind, None, dict(write.record))
+    if evidence.send_identity is not None:
+        state, reason, chain_id = decide_send_identity(evidence.send_identity)
+        return ActionDecision(state, reason, payload={"chain_id": chain_id})
+
     stored = evidence.stored
     state = stored.get("state")
 
-    if state in (REORG_REVERTED_STATE, REORG_LOST_STATE):
-        return ActionDecision(NOOP, None, dict(stored))
+    terminal = _terminal_stop(stored)
+    if terminal is not None:
+        return terminal
 
-    if state in REORG_STATES or evidence.invalidated_block_hash:
-        return decide_reorg(
-            ReorgEvidence(
-                stored=stored,
-                receipt=evidence.receipt,
-                receipt_check_failed=evidence.receipt_check_failed,
-                required_confirmations=evidence.required_confirmations,
-                identity_problem=evidence.identity_problem,
-                identity_detail=evidence.identity_detail,
-                event_problem=evidence.event_problem,
-                event_outcome=evidence.event_outcome,
-                event_detail=evidence.event_detail,
-                invalidated_block_hash=evidence.invalidated_block_hash,
-                invalidated_block_number=evidence.invalidated_block_number,
-                now=evidence.now,
-                horizon_seconds=evidence.horizon_seconds,
-                pending_since=evidence.pending_since,
-            )
-        )
+    invalidated_hash = evidence.invalidated_block_hash or stored.get(
+        "invalidated_block_hash"
+    )
+    reorg_marker = bool(
+        invalidated_hash
+        or stored.get("reorg_receipt")
+        or stored.get("reorg_pending_since") is not None
+    )
+    invalidated_number = (
+        evidence.invalidated_block_number
+        if evidence.invalidated_block_number is not None
+        else stored.get("invalidated_block_number")
+    )
+    pending_since = (
+        evidence.pending_since
+        if evidence.pending_since is not None
+        else stored.get("reorg_pending_since")
+    )
+    reorg_evidence = ReorgEvidence(
+        stored=stored,
+        receipt=evidence.receipt,
+        receipt_check_failed=evidence.receipt_check_failed,
+        required_confirmations=evidence.required_confirmations,
+        identity_problem=evidence.identity_problem,
+        identity_detail=evidence.identity_detail,
+        event_problem=evidence.event_problem,
+        event_outcome=evidence.event_outcome,
+        event_detail=evidence.event_detail,
+        invalidated_block_hash=invalidated_hash,
+        invalidated_block_number=invalidated_number,
+        now=evidence.now,
+        horizon_seconds=evidence.horizon_seconds,
+        pending_since=pending_since,
+    )
+    if state in REORG_STATES or reorg_marker:
+        return decide_reorg(reorg_evidence)
 
     if state == CONFIRMED:
         if evidence.receipt is not None and evidence.receipt.present:
-            return decide_reorg(
-                ReorgEvidence(
-                    stored=stored,
-                    receipt=evidence.receipt,
-                    receipt_check_failed=evidence.receipt_check_failed,
-                    required_confirmations=evidence.required_confirmations,
-                    identity_problem=evidence.identity_problem,
-                    identity_detail=evidence.identity_detail,
-                    event_problem=evidence.event_problem,
-                    event_outcome=evidence.event_outcome,
-                    event_detail=evidence.event_detail,
-                    invalidated_block_hash=evidence.invalidated_block_hash,
-                    invalidated_block_number=evidence.invalidated_block_number,
-                    now=evidence.now,
-                    horizon_seconds=evidence.horizon_seconds,
-                    pending_since=evidence.pending_since,
-                )
-            )
+            return decide_reorg(reorg_evidence)
         return ActionDecision(NOOP, None, dict(stored))
 
     if state == "FAILED":

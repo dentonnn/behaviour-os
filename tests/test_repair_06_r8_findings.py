@@ -21,6 +21,7 @@ from tests.refactor_06_support import (
     NEW_BLOCK_HASH,
     OLD_BLOCK_HASH,
     ORIGINAL_TX,
+    REPLACEMENT_TX,
     StaticRecoveryRpc,
     confirmed_settle_record,
     reorg_pending_record,
@@ -149,24 +150,40 @@ def test_identity_outage_during_reorg_never_resamples_the_pot(chain_env, attempt
 
 
 def test_core_rejects_a_same_height_stale_remine():
-    newer = confirmed_settle_record(block_number=20, block_hash=NEW_BLOCK_HASH)
-    stale = confirmed_settle_record(block_number=20, block_hash=OLD_BLOCK_HASH)
+    newer = confirmed_settle_record(
+        tx_hash=REPLACEMENT_TX,
+        block_number=20,
+        block_hash=NEW_BLOCK_HASH,
+        superseded=[ORIGINAL_TX],
+    )
+    stale = confirmed_settle_record(
+        tx_hash=ORIGINAL_TX, block_number=20, block_hash=OLD_BLOCK_HASH
+    )
 
     decision = core.decide_write(newer, stale)
 
     assert decision.kind == core.NOOP
+    assert decision.record["tx_hash"] == REPLACEMENT_TX
     assert decision.record["block_hash"] == NEW_BLOCK_HASH
 
 
 def test_remember_rejects_a_same_height_stale_remine():
     port = static_port()
-    newer = confirmed_settle_record(block_number=20, block_hash=NEW_BLOCK_HASH)
+    newer = confirmed_settle_record(
+        tx_hash=REPLACEMENT_TX,
+        block_number=20,
+        block_hash=NEW_BLOCK_HASH,
+        superseded=[ORIGINAL_TX],
+    )
     port._remember(newer)
-    stale = confirmed_settle_record(block_number=20, block_hash=OLD_BLOCK_HASH)
+    stale = confirmed_settle_record(
+        tx_hash=ORIGINAL_TX, block_number=20, block_hash=OLD_BLOCK_HASH
+    )
 
     applied = port._remember(stale)
 
     assert applied["state"] == "CONFIRMED"
+    assert applied["tx_hash"] == REPLACEMENT_TX
     assert applied["block_hash"] == NEW_BLOCK_HASH
     assert applied["block_number"] == 20
 

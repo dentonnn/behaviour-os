@@ -1099,17 +1099,20 @@ class AnvilChainPort:
             current_chain = None
             live_failed = True
         vault_chain = self._vault_chain_id()
-        state, reason, verified_chain = core.decide_send_identity(
-            core.SendIdentityEvidence(
-                live_chain_id=current_chain,
-                vault_chain_id=vault_chain,
-                expected_chain_id=expected_chain_id,
-                live_check_failed=live_failed,
+        decision = core.decide_action(
+            core.ActionEvidence(
+                send_identity=core.SendIdentityEvidence(
+                    live_chain_id=current_chain,
+                    vault_chain_id=vault_chain,
+                    expected_chain_id=expected_chain_id,
+                    live_check_failed=live_failed,
+                )
             )
         )
-        if state == "OK":
+        verified_chain = (decision.payload or {}).get("chain_id")
+        if decision.kind == "OK":
             return None, verified_chain
-        return (state, reason, None), None
+        return (decision.kind, decision.reason, None), None
 
     def _pre_send_identity_problem(
         self, expected_chain_id: int | str | None = None
@@ -1157,12 +1160,12 @@ class AnvilChainPort:
     ) -> dict[str, Any]:
         """Confirm only through the decision core's full canonical checks."""
         updated = dict(result)
+        updated.setdefault("state", "PENDING")
         updated["receipt"] = self._receipt_summary(receipt)
         block_number = int(receipt["blockNumber"], 16)
         block_hash = receipt["blockHash"]
         updated["block_number"] = block_number
         updated["block_hash"] = block_hash
-        kind = updated.get("kind")
         tx_hash = str(receipt.get("transactionHash") or updated.get("tx_hash") or "")
         depth_safe = self._confirmation_depth_safe(block_number)
 
@@ -1175,9 +1178,8 @@ class AnvilChainPort:
             event_outcome: str | None = None,
             event_detail: str | None = None,
         ) -> core.ActionDecision:
-            decision = core.decide_confirmation(
-                core.ConfirmationEvidence(
-                    kind=str(kind),
+            decision = core.decide_action(
+                core.ActionEvidence(
                     stored=updated,
                     receipt=receipt_evidence,
                     required_confirmations=self.confirmations,
@@ -1186,6 +1188,13 @@ class AnvilChainPort:
                     event_problem=event_problem,
                     event_outcome=event_outcome,
                     event_detail=event_detail,
+                    invalidated_block_hash=updated.get("invalidated_block_hash"),
+                    invalidated_block_number=updated.get(
+                        "invalidated_block_number"
+                    ),
+                    now=time.time(),
+                    horizon_seconds=self.reorg_recovery_horizon,
+                    pending_since=updated.get("reorg_pending_since"),
                 )
             )
             updated.update(decision.mutation or {})
@@ -1319,6 +1328,10 @@ class AnvilChainPort:
             )
         )
         if decision.kind == core.CONFIRM:
+            if (decision.mutation or {}).get("_reorg_restore"):
+                # The preserved payload already carries every behavioural fact;
+                # a re-mine only moves the block identity.
+                return updated
             updated.pop("detail", None)
             updated["confirmed_at"] = self._block_time(receipt["blockNumber"])
             return self._apply_confirmed_effects(updated)
@@ -1788,7 +1801,24 @@ class AnvilChainPort:
                 else record.get("reorg_pending_since")
             ),
         )
-        decision = core.decide_reorg(evidence)
+        decision = core.decide_action(
+            core.ActionEvidence(
+                stored=evidence.stored,
+                receipt=evidence.receipt,
+                receipt_check_failed=evidence.receipt_check_failed,
+                required_confirmations=evidence.required_confirmations,
+                identity_problem=evidence.identity_problem,
+                identity_detail=evidence.identity_detail,
+                event_problem=evidence.event_problem,
+                event_outcome=evidence.event_outcome,
+                event_detail=evidence.event_detail,
+                invalidated_block_hash=evidence.invalidated_block_hash,
+                invalidated_block_number=evidence.invalidated_block_number,
+                now=evidence.now,
+                horizon_seconds=evidence.horizon_seconds,
+                pending_since=evidence.pending_since,
+            )
+        )
         merged = dict(decision.mutation or record)
         for key, value in extra.items():
             if key not in ("chain_outcome", "detail"):
@@ -1866,8 +1896,16 @@ class AnvilChainPort:
         existing = self._actions.get(operation_key)
         if existing is None or existing.get("state") == "FAILED":
             return None
+        if existing.get("state") in core.OPERATOR_STATES:
+            return dict(existing)
         if existing.get("state") in _IN_FLIGHT_STATES:
+            if self._has_reorg_payload(existing):
+                return self._reconcile_reorg_pending(existing)
             return self._reconcile_in_flight(existing)
+        if existing.get("state") == _REORG_PENDING or self._has_reorg_payload(
+            existing
+        ):
+            return self._reconcile_reorg_pending(existing)
         return dict(existing)
 
     def _logical_replay_guard(
@@ -1895,8 +1933,14 @@ class AnvilChainPort:
             state = action.get("state")
             if state == "FAILED":
                 continue
+            if state in core.OPERATOR_STATES:
+                return dict(action)
             if state in _IN_FLIGHT_STATES:
+                if self._has_reorg_payload(action):
+                    return self._reconcile_reorg_pending(action)
                 return self._reconcile_in_flight(action)
+            if state == _REORG_PENDING or self._has_reorg_payload(action):
+                return self._reconcile_reorg_pending(action)
             return dict(action)
         return None
 
@@ -1981,6 +2025,10 @@ class AnvilChainPort:
             )
             if current.get("state") not in _IN_FLIGHT_STATES:
                 return current
+            if self._has_reorg_payload(current):
+                # A preserved reorg payload is reclaimed by reorg recovery, never
+                # by the ordinary in-flight path.
+                return self._reconcile_reorg_pending(current)
             tx_hash = current.get("tx_hash")
             if tx_hash:
                 # Clause 7: the full identity set, active and superseded.
@@ -2042,8 +2090,8 @@ class AnvilChainPort:
                     # The decision inputs could not be read: never send on stale
                     # evidence.
                     return self._awaiting(current)
-                decision = core.decide_in_flight(
-                    core.InFlightEvidence(
+                decision = core.decide_action(
+                    core.ActionEvidence(
                         stored=current,
                         receipt=None,
                         latest_nonce=latest,
@@ -2095,8 +2143,8 @@ class AnvilChainPort:
                 return self._remember(self._awaiting(current))
             if reconciled is not None:
                 return self._remember(reconciled)
-            decision = core.decide_in_flight(
-                core.InFlightEvidence(
+            decision = core.decide_action(
+                core.ActionEvidence(
                     stored=current,
                     receipt=None,
                     now=time.time(),
@@ -2127,10 +2175,16 @@ class AnvilChainPort:
             existing = self._stored_confirmation(incoming)
             if existing is None:
                 existing = self._actions.get(incoming.get("operation_key"))
-            decision = core.decide_write(existing, incoming, now=time.time())
+            decision = core.decide_action(
+                core.ActionEvidence(
+                    existing=existing,
+                    incoming=incoming,
+                    now=time.time(),
+                )
+            )
             if decision.is_noop and existing is not None:
                 return dict(existing)
-            record = dict(decision.record)
+            record = dict(decision.mutation or {})
             record.pop("_reorg_restore", None)
             key = (
                 existing.get("operation_key")
@@ -2140,6 +2194,15 @@ class AnvilChainPort:
             self._actions[key] = record
             self._persist()
             return dict(record)
+
+    @staticmethod
+    def _has_reorg_payload(record: dict[str, Any]) -> bool:
+        """Whether a record carries a preserved reorg payload to recover."""
+        return bool(
+            record.get("invalidated_block_hash")
+            or record.get("reorg_receipt")
+            or record.get("reorg_pending_since")
+        )
 
     def _stored_confirmation(
         self, result: dict[str, Any]
