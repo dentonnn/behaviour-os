@@ -476,19 +476,21 @@ def _stale_reorg_generation(
 def _restores_invalidated_block(
     existing: Mapping[str, Any], incoming: Mapping[str, Any]
 ) -> bool:
-    """Whether the write is an explicit restore of the stored block identity.
+    """Whether the write explicitly restores the stored block identity.
 
     A reorg restore carries the invalidated block that the stored confirmation
     occupied; that is the only same-height path allowed to move the identity.
+    A restore of a different (older) block identity is a stale writer.
     """
-    if incoming.get("_reorg_restore"):
-        return True
-    invalidated = incoming.get("invalidated_block_hash")
     existing_hash = existing.get("block_hash")
-    return bool(
-        invalidated
-        and existing_hash
-        and _norm(invalidated) == _norm(existing_hash)
+    if not existing_hash:
+        return bool(incoming.get("_reorg_restore"))
+    origins = (
+        incoming.get("invalidated_block_hash"),
+        incoming.get("_reorg_restore_origin"),
+    )
+    return any(
+        origin and _norm(origin) == _norm(existing_hash) for origin in origins
     )
 
 

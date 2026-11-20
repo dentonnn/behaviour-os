@@ -144,6 +144,34 @@ def test_delayed_same_tx_writer_from_an_older_fork_is_a_noop(surface, variant):
 
 
 @pytest.mark.parametrize("surface", SURFACES)
+def test_stale_restore_of_an_older_block_cannot_roll_back_the_stored_block(surface):
+    port = static_port()
+    key = f"r9-restore-{surface.lower()}"
+    canonical = _record(
+        surface,
+        operation_key=key,
+        block_number=20,
+        block_hash=NEW_BLOCK_HASH,
+    )
+    port._remember(canonical)
+    stale_restore = _record(
+        surface,
+        operation_key=key,
+        block_number=20,
+        block_hash=OLD_BLOCK_HASH,
+    )
+    stale_restore["_reorg_restore"] = True
+    stale_restore["_reorg_restore_origin"] = OLD_BLOCK_HASH
+    stale_restore["invalidated_block_hash"] = OLD_BLOCK_HASH
+
+    applied = port._remember(stale_restore)
+
+    assert applied["block_hash"].lower() == NEW_BLOCK_HASH.lower()
+    assert applied["block_number"] == 20
+    assert port._actions[key]["block_hash"].lower() == NEW_BLOCK_HASH.lower()
+
+
+@pytest.mark.parametrize("surface", SURFACES)
 def test_core_orders_same_tx_writes_by_full_block_identity(surface):
     existing = _record(
         surface,

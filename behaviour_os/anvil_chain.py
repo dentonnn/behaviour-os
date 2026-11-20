@@ -1863,6 +1863,10 @@ class AnvilChainPort:
             )
         )
         merged = dict(decision.mutation or record)
+        if merged.get("state") == "CONFIRMED":
+            origin = record.get("invalidated_block_hash")
+            if origin is not None:
+                merged["_reorg_restore_origin"] = origin
         for key, value in extra.items():
             if key not in ("chain_outcome", "detail"):
                 merged[key] = value
@@ -2228,6 +2232,7 @@ class AnvilChainPort:
                 return dict(existing)
             record = dict(decision.mutation or {})
             record.pop("_reorg_restore", None)
+            record.pop("_reorg_restore_origin", None)
             key = (
                 existing.get("operation_key")
                 if existing is not None
