@@ -25,7 +25,8 @@ class Scheduler:
             "ok": True,
             "now": utc_iso(now),
             "ran": ran,
-            "next_action": "Due work is durable; the next tick resumes from the queue.",
+            "next_action": self.engine.operator_review_guidance()
+            or "Due work is durable; the next tick resumes from the queue.",
         }
 
     def _enqueue(self, conn, now) -> None:
@@ -137,7 +138,9 @@ class Scheduler:
     def _reminder_message(self, day) -> str:
         snapshot = self.engine.check()
         steps = snapshot["steps"]
-        return (
+        message = (
             f"Behaviour OS {iso_date(day)}: steps={steps} target={snapshot['target']} "
             f"deadline={snapshot['cutoff']} stake={snapshot['coverage']['state']}."
         )
+        review = self.engine.operator_review_guidance()
+        return f"{message} {review}" if review else message

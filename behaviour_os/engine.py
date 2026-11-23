@@ -10,6 +10,14 @@ from typing import Any
 
 from behaviour_os.errors import CorosUnavailable, DomainError, OperationalBlocker
 from behaviour_os.models import ObservationInput
+from behaviour_os.recovery_core import (
+    OPERATOR_REVIEW_KEY,
+    ActionEvidence,
+    action_guidance,
+    action_view,
+    decide_action,
+    is_operator_stop,
+)
 from behaviour_os.repository import SQLiteRepository
 from behaviour_os.timeutil import (
     SERVICE_TIMEZONE,
@@ -18,6 +26,7 @@ from behaviour_os.timeutil import (
     iso_date,
     local_date_of,
     parse_date,
+    parse_timestamp,
     parse_utc,
     utc_iso,
 )
@@ -70,6 +79,14 @@ def _operation_lock(path: str, operation_key: str) -> threading.Lock:
         return _OPERATION_LOCKS.setdefault((path, operation_key), threading.Lock())
 
 
+def _recovery_state(state: str, reason: str | None) -> str:
+    """Present the core's decision as the recovery-state vocabulary."""
+    decision = decide_action(
+        ActionEvidence(stored={"state": state, "reason": reason})
+    )
+    return action_view(decision, state, reason)
+
+
 def _require_positive_int(value: Any, code: str, field: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
         raise DomainError(code, f"{field} must be an integer")
@@ -80,6 +97,16 @@ def _require_positive_int(value: Any, code: str, field: str) -> int:
 
 def _fingerprint(payload: dict[str, Any]) -> str:
     return json.dumps(payload, sort_keys=True, separators=(",", ":"))
+
+
+def _observation_instant(value: Any):
+    """Normalize a stored observation timestamp on read; None means unusable."""
+    if value is None:
+        return None
+    try:
+        return parse_timestamp(str(value))
+    except (TypeError, ValueError):
+        return None
 
 
 class Engine:
@@ -144,7 +171,63 @@ class Engine:
                 "REQUEST_ID_CONFLICT",
                 f"request_id {request_id!r} was already used with different arguments",
             )
-        return json.loads(row["response_json"])
+        response = json.loads(row["response_json"])
+        return self._refresh_replay_response(conn, tool, payload, response)
+
+    @staticmethod
+    def _overlay_derived(cached: Any, current: Any) -> None:
+        """Replace only the derived fields; the recorded payload stays verbatim."""
+        if not isinstance(cached, dict) or not isinstance(current, dict):
+            return
+        cached["recovery_state"] = current.get("recovery_state")
+        cached[OPERATOR_REVIEW_KEY] = current.get(OPERATOR_REVIEW_KEY)
+
+    @classmethod
+    def _overlay_claims(cls, cached: Any, current: Any) -> None:
+        if not isinstance(cached, list):
+            return
+        by_id = {
+            item.get("claim_id"): item
+            for item in current
+            if isinstance(item, dict)
+        }
+        for item in cached:
+            if isinstance(item, dict) and item.get("claim_id") in by_id:
+                cls._overlay_derived(item, by_id[item["claim_id"]])
+
+    def _refresh_replay_response(
+        self, conn, tool: str, payload: dict[str, Any], response: dict[str, Any]
+    ) -> dict[str, Any]:
+        """D34: replay the recorded outcome, derive guidance from current state."""
+        if not isinstance(response, dict):
+            return response
+        try:
+            if tool == "settle":
+                day = self._local_date(payload["local_date"])
+                settlement = self._settlement_view(conn, day)
+                claims = self._claims_view(conn, day)
+                reward = self._reward_view(conn, day)
+                self._overlay_derived(response.get("settlement"), settlement)
+                self._overlay_claims(response.get("claims"), claims)
+                response["next_action"] = (
+                    self._day_review_guidance(settlement, claims, reward)
+                    or self._settlement_next_action(settlement)
+                )
+            elif tool == "claim":
+                claims = self._all_claim_views(conn)
+                self._overlay_claims(response.get("claims"), claims)
+                claim_guidance, outstanding = self._claim_next_action(claims)
+                response["outstanding"] = outstanding
+                response["next_action"] = (
+                    self._persisted_operator_guidance(conn) or claim_guidance
+                )
+            else:
+                guidance = self._persisted_operator_guidance(conn)
+                if guidance is not None:
+                    response["next_action"] = guidance
+        except (KeyError, TypeError, ValueError):
+            return response
+        return response
 
     def _record_request(
         self,
@@ -453,6 +536,19 @@ class Engine:
 
         event_view = None
         if event is not None:
+            review = None
+            if event["operation_key"]:
+                action = conn.execute(
+                    "SELECT receipt_json FROM chain_actions WHERE operation_key = ?",
+                    (event["operation_key"],),
+                ).fetchone()
+                if action is not None and action["receipt_json"]:
+                    try:
+                        review = json.loads(action["receipt_json"]).get(
+                            OPERATOR_REVIEW_KEY
+                        )
+                    except (TypeError, ValueError):
+                        review = None
             event_view = {
                 "event_id": event["event_id"],
                 "allocation_id": event["allocation_id"],
@@ -464,9 +560,15 @@ class Engine:
                 "amount_wei": event["amount_wei"],
                 "state": event["state"],
                 "reason": event["reason"],
+                "recovery_state": (
+                    "OPERATOR_REVIEW"
+                    if review is not None
+                    else _recovery_state(event["state"], event["reason"])
+                ),
                 "reward_id": event["reward_id"],
                 "operation_key": event["operation_key"],
                 "claim_id": event["claim_id"],
+                OPERATOR_REVIEW_KEY: review,
             }
         return {
             "rule": rule_view,
@@ -604,6 +706,7 @@ class Engine:
             if opened_today:
                 self._open_commitment(conn, today, config)
 
+            review_guidance = self._persisted_operator_guidance(conn)
             response = {
                 "ok": True,
                 "effective_date": iso_date(effective),
@@ -611,7 +714,8 @@ class Engine:
                 "target": target,
                 "base_stake_wei": str(base_stake_wei),
                 "timezone": SERVICE_TIMEZONE,
-                "next_action": (
+                "next_action": review_guidance
+                or (
                     "Today's commitment is open. Check in before midnight."
                     if opened_today
                     else "The change applies from the next local calendar date."
@@ -658,16 +762,20 @@ class Engine:
             " WHERE source = ? AND local_date = ? AND validation_status = 'VALID'"
             "   AND steps >= 0"
         )
-        if cutoff is not None:
-            sql += " AND received_at < ?"
-        sql += " ORDER BY received_at DESC, id DESC LIMIT 1"
+        cutoff_instant = _observation_instant(cutoff) if cutoff is not None else None
         for source in sources:
-            args = [source, iso_date(day)]
-            if cutoff is not None:
-                args.append(cutoff)
-            row = conn.execute(sql, args).fetchone()
-            if row is not None:
-                return row
+            rows = conn.execute(sql, (source, iso_date(day))).fetchall()
+            usable = []
+            for row in rows:
+                instant = _observation_instant(row["received_at"])
+                if instant is None:
+                    continue
+                if cutoff_instant is not None and instant >= cutoff_instant:
+                    continue
+                usable.append((instant, row["id"], row))
+            if usable:
+                usable.sort(key=lambda item: (item[0], item[1]), reverse=True)
+                return usable[0][2]
         return None
 
     def _state_before(self, conn, day: date) -> tuple[int, bool]:
@@ -1009,7 +1117,8 @@ class Engine:
                     ),
                 },
                 "coverage": self._coverage(conn, day),
-                "next_action": "Check in again before midnight to correct the count.",
+                "next_action": self._persisted_operator_guidance(conn)
+                or "Check in again before midnight to correct the count.",
             }
             self._record_request(conn, request_id, "check_in", payload, response)
             return response
@@ -1115,7 +1224,8 @@ class Engine:
                 "cutoff": utc_iso(cutoff_at(today)),
                 "connectivity": connectivity,
                 "coverage": self._coverage(conn, today),
-                "next_action": (
+                "next_action": self._persisted_operator_guidance(conn)
+                or (
                     "Target reached; the result freezes at local midnight."
                     if gap == 0
                     else "Keep moving, or submit a manual check-in before local midnight."
@@ -1193,19 +1303,34 @@ class Engine:
                         "after_seq": last["id"],
                     }
                 )
+            records = [
+                self._history_record(conn, row, max_observation_seq, as_of)
+                for row in page_rows
+            ]
+            review_guidance = next(
+                (
+                    guidance
+                    for guidance in (
+                        self._day_review_guidance(
+                            record["settlement"], record["claims"], record["reward"]
+                        )
+                        for record in records
+                    )
+                    if guidance
+                ),
+                None,
+            )
             return {
                 "ok": True,
                 "from_date": iso_date(start),
                 "to_date": iso_date(end),
                 "page_size": page_size,
                 "reward_rule": self._reward_rule_view(conn),
-                "records": [
-                    self._history_record(conn, row, max_observation_seq, as_of)
-                    for row in page_rows
-                ],
+                "records": records,
                 "has_more": has_more,
                 "next_cursor": next_cursor,
-                "next_action": (
+                "next_action": review_guidance
+                or (
                     "Request the next page with next_cursor."
                     if has_more
                     else "The requested range is complete."
@@ -1245,10 +1370,18 @@ class Engine:
             (commitment["local_date"], as_of),
         ).fetchone()
         observation_rows = conn.execute(
-            "SELECT * FROM observations WHERE local_date = ? AND id <= ?"
-            " ORDER BY received_at, id",
+            "SELECT * FROM observations WHERE local_date = ? AND id <= ?",
             (commitment["local_date"], max_observation_seq),
         ).fetchall()
+        observation_rows = sorted(
+            observation_rows,
+            key=lambda row: (
+                _observation_instant(row["received_at"]) or parse_timestamp(
+                    "1970-01-01T00:00:00Z"
+                ),
+                row["id"],
+            ),
+        )
         usable = [
             row
             for row in observation_rows
@@ -1269,7 +1402,11 @@ class Engine:
                 candidates = [row for row in usable if row["source"] == source]
                 if candidates:
                     selected = max(
-                        candidates, key=lambda row: (row["received_at"], row["id"])
+                        candidates,
+                        key=lambda row: (
+                            _observation_instant(row["received_at"]),
+                            row["id"],
+                        ),
                     )
                     break
         observations = [
@@ -1328,6 +1465,21 @@ class Engine:
             "late_backfill": any(item["late"] for item in observations),
         }
 
+    @staticmethod
+    def _action_reason(conn, operation_key: str | None) -> str | None:
+        if not operation_key:
+            return None
+        row = conn.execute(
+            "SELECT receipt_json FROM chain_actions WHERE operation_key = ?",
+            (operation_key,),
+        ).fetchone()
+        if row is None or not row["receipt_json"]:
+            return None
+        try:
+            return json.loads(row["receipt_json"]).get("reason")
+        except (TypeError, ValueError):
+            return None
+
     def _settlement_view(self, conn, day: date):
         row = conn.execute(
             "SELECT * FROM chain_actions WHERE operation_key = ?",
@@ -1336,41 +1488,130 @@ class Engine:
         if row is None:
             return None
         intent = json.loads(row["intent_json"])
+        raw = json.loads(row["receipt_json"]) if row["receipt_json"] else {}
+        receipt = raw.get("receipt") if isinstance(raw, dict) else None
+        review = (
+            raw.get(OPERATOR_REVIEW_KEY) if isinstance(raw, dict) else None
+        )
         return {
             "operation_key": row["operation_key"],
             "kind": row["kind"],
             "state": row["state"],
+            "recovery_state": (
+                "OPERATOR_REVIEW"
+                if review is not None
+                else _recovery_state(row["state"], raw.get("reason"))
+            ),
+            "reason": raw.get("reason"),
             "outcome": intent.get("outcome"),
+            "chain_outcome": raw.get("chain_outcome"),
             "round_nonce": row["round_nonce"],
+            "chain_id": intent.get("chain_id"),
+            "vault": intent.get("vault"),
             "tx_hash": row["tx_hash"],
+            "nonce": raw.get("nonce"),
             "attempts": row["attempts"],
-            "receipt": json.loads(row["receipt_json"]) if row["receipt_json"] else None,
+            "block_number": raw.get("block_number"),
+            "block_hash": raw.get("block_hash"),
+            "confirmations": raw.get("confirmations"),
+            "superseded_tx_hashes": raw.get("superseded_tx_hashes", []),
+            "receipt": receipt,
+            OPERATOR_REVIEW_KEY: raw.get(OPERATOR_REVIEW_KEY),
         }
+
+    def _claim_reason_and_state(self, conn, row) -> tuple[str | None, str]:
+        reason = self._action_reason(conn, row["operation_key"])
+        return reason, _recovery_state(row["state"], reason)
+
+    @staticmethod
+    def _claim_decision_evidence(item: dict[str, Any]) -> dict[str, Any]:
+        review = item.get(OPERATOR_REVIEW_KEY)
+        if isinstance(review, dict):
+            return {"state": review.get("state"), "reason": review.get("reason")}
+        return {"state": item.get("state"), "reason": item.get("reason")}
+
+    @classmethod
+    def _operator_review_guidance(cls, *items: Any) -> str | None:
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            decision = decide_action(
+                ActionEvidence(stored=cls._claim_decision_evidence(item))
+            )
+            if is_operator_stop(decision):
+                return action_guidance(decision)
+        return None
+
+    @classmethod
+    def _persisted_operator_guidance(
+        cls, conn, day: date | None = None
+    ) -> str | None:
+        """Derive guidance from annotations in SQLite, the durable source.
+
+        The adapter cache is a freshness aid, never the record of a sticky
+        operator warning; this query remains valid when that cache is absent.
+        """
+        if day is None:
+            rows = conn.execute(
+                "SELECT receipt_json FROM chain_actions ORDER BY operation_key"
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT receipt_json FROM chain_actions WHERE local_date = ?"
+                " ORDER BY operation_key",
+                (iso_date(day),),
+            ).fetchall()
+        for row in rows:
+            if not row["receipt_json"]:
+                continue
+            try:
+                stored = json.loads(row["receipt_json"])
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(stored, dict):
+                continue
+            if stored.get(OPERATOR_REVIEW_KEY) is None:
+                continue
+            guidance = cls._operator_review_guidance(stored)
+            if guidance is not None:
+                return guidance
+        return None
+
+    def operator_review_guidance(self) -> str | None:
+        with self.repo.transaction() as conn:
+            return self._persisted_operator_guidance(conn)
+
+    @classmethod
+    def _day_review_guidance(
+        cls, settlement: Any, claims: Any, reward: Any
+    ) -> str | None:
+        allocation = reward.get("allocation") if isinstance(reward, dict) else None
+        return cls._operator_review_guidance(
+            settlement, *(claims or ()), allocation
+        )
 
     def _claims_view(self, conn, day: date) -> list[dict[str, Any]]:
         rows = conn.execute(
             "SELECT * FROM claims WHERE local_date = ? ORDER BY claim_id",
             (iso_date(day),),
         ).fetchall()
-        return [
-            {
-                "claim_id": row["claim_id"],
-                "amount_wei": row["amount_wei"],
-                "payee": row["payee"],
-                "state": row["state"],
-                "tx_hash": row["tx_hash"],
-                "kind": row["kind"]
-                or (
-                    "REWARD"
-                    if row["claim_id"].startswith("claim:reward:")
-                    else "REFUND"
-                ),
-            }
-            for row in rows
-        ]
+        return [self._claim_view(conn, row) for row in rows]
 
     def _apply_action_result(self, conn, action_row, result: dict[str, Any], now) -> None:
         state = result.get("state", "FAILED")
+        if action_row["kind"] == "SETTLE" and state == "CONFIRMED":
+            intent = json.loads(action_row["intent_json"])
+            onchain_outcome = result.get("outcome")
+            if onchain_outcome is not None and onchain_outcome != intent.get("outcome"):
+                state = "MISMATCH"
+                result = dict(result)
+                result.update(
+                    {
+                        "state": "MISMATCH",
+                        "reason": "ONCHAIN_OUTCOME_MISMATCH",
+                        "chain_outcome": onchain_outcome,
+                    }
+                )
         conn.execute(
             "UPDATE chain_actions SET state = ?, tx_hash = ?, attempts = attempts + 1,"
             " receipt_json = ?, updated_at = ? WHERE operation_key = ?",
@@ -1382,6 +1623,16 @@ class Engine:
                 action_row["operation_key"],
             ),
         )
+        if action_row["kind"] == "SETTLE" and state != "CONFIRMED":
+            refund_claim_id = f"claim:{action_row['round_nonce']}:refund"
+            conn.execute(
+                "DELETE FROM claims WHERE claim_id = ? AND state != 'CONFIRMED'",
+                (refund_claim_id,),
+            )
+            conn.execute(
+                "DELETE FROM chain_actions WHERE operation_key = ?",
+                (f"claim:{refund_claim_id}",),
+            )
         if action_row["kind"] == "SETTLE" and state == "CONFIRMED":
             claim_id = result.get("claim_id")
             if claim_id is not None:
@@ -1492,6 +1743,7 @@ class Engine:
             self._refresh_funding(conn, day)
             round_row = self._ensure_round(conn, day, commitment)
             coverage = self._coverage(conn, day)
+            review_guidance = self._persisted_operator_guidance(conn)
             identity = self._chain_identity()
             expected = int(commitment["principal_wei"])
             round_view = {
@@ -1512,7 +1764,8 @@ class Engine:
                     "quote_wei": str(expected),
                     "intent": intent,
                     "coverage": coverage,
-                    "next_action": (
+                    "next_action": review_guidance
+                    or (
                         "Submit the unsigned deposit from the configured wallet, then "
                         "repeat place_stake with the transaction hash."
                         if coverage["state"] not in ("FUNDED", "LATE")
@@ -1530,7 +1783,8 @@ class Engine:
                     "quote_wei": str(expected),
                     "funding": observed,
                     "coverage": coverage,
-                    "next_action": (
+                    "next_action": review_guidance
+                    or (
                         "Funding is confirmed for this round."
                         if coverage["state"] == "FUNDED"
                         else "The funding is not admitted; follow the coverage warning."
@@ -1539,21 +1793,31 @@ class Engine:
             self._record_request(conn, request_id, "place_stake", payload, response)
             return response
 
+    @staticmethod
+    def _settlement_next_action(settlement: dict[str, Any] | None) -> str:
+        stored = (
+            {"state": "PENDING", "reason": None}
+            if settlement is None
+            else Engine._claim_decision_evidence(settlement)
+        )
+        decision = decide_action(ActionEvidence(stored=stored))
+        return action_guidance(decision, surface="settlement")
+
     def _settlement_response(self, conn, day: date, evaluation) -> dict[str, Any]:
         coverage = self._coverage(conn, day)
+        settlement = self._settlement_view(conn, day)
+        claims = self._claims_view(conn, day)
+        reward = self._reward_view(conn, day)
         return {
             "ok": True,
             "effective_date": iso_date(day),
             "outcome": evaluation["outcome"],
             "operation_key": f"settle:{iso_date(day)}",
-            "settlement": self._settlement_view(conn, day),
-            "claims": self._claims_view(conn, day),
+            "settlement": settlement,
+            "claims": claims,
             "coverage": coverage,
-            "next_action": (
-                "Settlement is confirmed; claim outstanding credits."
-                if (self._settlement_view(conn, day) or {}).get("state") == "CONFIRMED"
-                else "Settlement is pending reconciliation; retry with the same intent."
-            ),
+            "next_action": self._day_review_guidance(settlement, claims, reward)
+            or self._settlement_next_action(settlement),
         }
 
     def settle(self, local_date: str, request_id: str) -> dict[str, Any]:
@@ -1614,7 +1878,7 @@ class Engine:
             action = conn.execute(
                 "SELECT * FROM chain_actions WHERE operation_key = ?", (operation_key,)
             ).fetchone()
-            if action["state"] == "CONFIRMED":
+            if action["state"] in ("CONFIRMED", "MISMATCH"):
                 response = self._settlement_response(conn, day, evaluation)
                 self._record_request(conn, request_id, "settle", payload, response)
                 return response
@@ -1632,14 +1896,82 @@ class Engine:
             self._record_request(conn, request_id, "settle", payload, response)
             return response
 
-    def _claim_view(self, row) -> dict[str, Any]:
+    def _claim_view(self, conn, row) -> dict[str, Any]:
+        reason, recovery_state = self._claim_reason_and_state(conn, row)
+        action = None
+        if row["operation_key"]:
+            action = conn.execute(
+                "SELECT * FROM chain_actions WHERE operation_key = ?",
+                (row["operation_key"],),
+            ).fetchone()
+        raw: dict[str, Any] = {}
+        if action is not None and action["receipt_json"]:
+            try:
+                loaded = json.loads(action["receipt_json"])
+            except (TypeError, ValueError):
+                loaded = {}
+            if isinstance(loaded, dict):
+                raw = loaded
+        if raw.get(OPERATOR_REVIEW_KEY) is not None:
+            recovery_state = "OPERATOR_REVIEW"
         return {
             "claim_id": row["claim_id"],
             "amount_wei": row["amount_wei"],
             "payee": row["payee"],
             "state": row["state"],
+            "recovery_state": recovery_state,
+            "reason": reason,
             "tx_hash": row["tx_hash"],
+            "operation_key": row["operation_key"],
+            "attempts": action["attempts"] if action is not None else 0,
+            "nonce": raw.get("nonce"),
+            "chain_id": raw.get("chain_id"),
+            "block_number": raw.get("block_number"),
+            "block_hash": raw.get("block_hash"),
+            "confirmations": raw.get("confirmations"),
+            "superseded_tx_hashes": raw.get("superseded_tx_hashes", []),
+            "receipt": raw.get("receipt"),
+            OPERATOR_REVIEW_KEY: raw.get(OPERATOR_REVIEW_KEY),
+            "kind": row["kind"]
+            or (
+                "REWARD"
+                if row["claim_id"].startswith("claim:reward:")
+                else "REFUND"
+            ),
         }
+
+    def _all_claim_views(self, conn) -> list[dict[str, Any]]:
+        rows = conn.execute(
+            "SELECT * FROM claims ORDER BY created_at, claim_id"
+        ).fetchall()
+        return [self._claim_view(conn, row) for row in rows]
+
+    @classmethod
+    def _claim_next_action(
+        cls, claim_views: list[dict[str, Any]]
+    ) -> tuple[str, list[dict[str, Any]]]:
+        outstanding = [
+            item
+            for item in claim_views
+            if item["state"] != "CONFIRMED"
+            or item.get(OPERATOR_REVIEW_KEY) is not None
+        ]
+        decisions = [
+            decide_action(
+                ActionEvidence(stored=cls._claim_decision_evidence(item))
+            )
+            for item in outstanding
+        ]
+        if not outstanding:
+            representative = decide_action(
+                ActionEvidence(stored={"state": "CONFIRMED"})
+            )
+        else:
+            representative = next(
+                (item for item in decisions if is_operator_stop(item)),
+                decisions[0],
+            )
+        return action_guidance(representative, surface="claim"), outstanding
 
     def claim(self, request_id: str) -> dict[str, Any]:
         payload: dict[str, Any] = {}
@@ -1652,20 +1984,26 @@ class Engine:
             self._advance(conn)
             now = self._now()
             rows = conn.execute(
-                "SELECT * FROM claims WHERE state IN"
-                " ('OUTSTANDING', 'SUBMITTED', 'FAILED', 'UNCERTAIN')"
-                " ORDER BY created_at, claim_id"
+                "SELECT * FROM claims ORDER BY created_at, claim_id"
             ).fetchall()
             if not rows:
                 response = {
                     "ok": True,
                     "claims": [],
                     "outstanding": [],
-                    "next_action": "There are no outstanding claims.",
+                    "next_action": self._persisted_operator_guidance(conn)
+                    or "There are no outstanding claims.",
                 }
                 self._record_request(conn, request_id, "claim", payload, response)
                 return response
-            round_nonces = rows
+            retryable_states = {
+                "OUTSTANDING",
+                "PENDING",
+                "SUBMITTED",
+                "FAILED",
+                "UNCERTAIN",
+            }
+            round_nonces = [row for row in rows if row["state"] in retryable_states]
 
         results = []
         for row in round_nonces:
@@ -1714,20 +2052,15 @@ class Engine:
                     results.append(result)
 
         with self.repo.transaction() as conn:
-            claims = conn.execute(
-                "SELECT * FROM claims ORDER BY created_at, claim_id"
-            ).fetchall()
-            outstanding = [self._claim_view(row) for row in claims if row["state"] != "CONFIRMED"]
+            claim_views = self._all_claim_views(conn)
+            claim_guidance, outstanding = self._claim_next_action(claim_views)
             response = {
                 "ok": True,
-                "claims": [self._claim_view(row) for row in claims],
+                "claims": claim_views,
                 "attempted": results,
                 "outstanding": outstanding,
-                "next_action": (
-                    "All claims are confirmed."
-                    if not outstanding
-                    else "At least one claim remains outstanding; retry claim."
-                ),
+                "next_action": self._persisted_operator_guidance(conn)
+                or claim_guidance,
             }
             self._record_request(conn, request_id, "claim", payload, response)
             return response
@@ -1742,7 +2075,7 @@ class Engine:
                 rows = conn.execute(
                     "SELECT * FROM chain_actions"
                     " WHERE kind IN ('SETTLE', 'REWARD', 'CLAIM')"
-                    " AND state IN ('QUEUED', 'SUBMITTED', 'UNCERTAIN', 'FAILED')"
+                    " AND state IN ('QUEUED', 'SUBMITTED', 'PENDING', 'UNCERTAIN', 'FAILED')"
                     " ORDER BY CASE kind WHEN 'SETTLE' THEN 0 WHEN 'REWARD' THEN 1"
                     " ELSE 2 END, updated_at, operation_key"
                 ).fetchall()
@@ -1764,6 +2097,7 @@ class Engine:
                     if current is None or current["state"] not in (
                         "QUEUED",
                         "SUBMITTED",
+                        "PENDING",
                         "UNCERTAIN",
                         "FAILED",
                     ):
@@ -1818,6 +2152,7 @@ class Engine:
         now = self._now()
         reconciled: list[dict[str, Any]] = []
         with self.repo.transaction() as conn:
+            review_guidance = self._persisted_operator_guidance(conn)
             actions = conn.execute(
                 "SELECT * FROM chain_actions ORDER BY updated_at, operation_key"
             ).fetchall()
@@ -1825,7 +2160,29 @@ class Engine:
                 status = self.chain.action_status(action["operation_key"])
                 if status.get("state", "MISSING") == "MISSING":
                     continue
-                if status.get("state") == action["state"]:
+                stored = {}
+                if action["receipt_json"]:
+                    try:
+                        stored = json.loads(action["receipt_json"])
+                    except (TypeError, ValueError):
+                        stored = {}
+                if review_guidance is None and isinstance(stored, dict):
+                    if stored.get(OPERATOR_REVIEW_KEY) is not None:
+                        review_guidance = self._operator_review_guidance(stored)
+                if (
+                    review_guidance is None
+                    and status.get(OPERATOR_REVIEW_KEY) is not None
+                ):
+                    review_guidance = self._operator_review_guidance(status)
+                same_state = status.get("state") == action["state"]
+                same_position = (
+                    status.get("block_hash") == stored.get("block_hash")
+                    and status.get("tx_hash") == action["tx_hash"]
+                )
+                same_review = status.get(OPERATOR_REVIEW_KEY) == stored.get(
+                    OPERATOR_REVIEW_KEY
+                )
+                if same_state and same_position and same_review:
                     continue
                 self._apply_action_result(conn, action, status, now)
                 reconciled.append(
@@ -1845,7 +2202,8 @@ class Engine:
             "ok": True,
             "reconciled": reconciled,
             "processed": processed,
-            "next_action": "Recovery reconciled chain actions and elapsed dates.",
+            "next_action": review_guidance
+            or "Recovery reconciled chain actions and elapsed dates.",
         }
 
     def ingest(self) -> dict[str, Any]:
@@ -1856,14 +2214,26 @@ class Engine:
             for observation in fetched:
                 self._insert_observation(conn, observation)
             self._advance(conn)
-        return {"ok": True, "inserted": len(fetched), "fetched": len(fetched)}
+            guidance = self._persisted_operator_guidance(conn)
+        return {
+            "ok": True,
+            "inserted": len(fetched),
+            "fetched": len(fetched),
+            "next_action": guidance
+            or "Ingestion recorded; the next scheduler tick resumes due work.",
+        }
 
     def advance(self) -> dict[str, Any]:
         with self.repo.transaction() as conn:
             if self._latest_config(conn) is None:
                 raise DomainError("SETUP_REQUIRED", "set_target has not configured the service")
             self._advance(conn)
-        return {"ok": True}
+            guidance = self._persisted_operator_guidance(conn)
+        return {
+            "ok": True,
+            "next_action": guidance
+            or "The engine advanced to the current local date.",
+        }
 
     def status(self, local_date: str | None = None) -> dict[str, Any]:
         with self.repo.transaction() as conn:
@@ -1909,6 +2279,9 @@ class Engine:
                     "target_snapshot": evaluation["target_snapshot"],
                     "multiplier_snapshot": evaluation["multiplier_snapshot"],
                 }
+            settlement = self._settlement_view(conn, day)
+            claims = self._claims_view(conn, day)
+            reward = self._reward_view(conn, day)
             return {
                 "ok": True,
                 "effective_date": iso_date(day),
@@ -1927,10 +2300,13 @@ class Engine:
                     "miss_flag": bool(latest["miss_flag_after"]) if latest is not None else False,
                 },
                 "coverage": self._coverage(conn, day),
-                "settlement": self._settlement_view(conn, day),
-                "claims": self._claims_view(conn, day),
-                "reward": self._reward_view(conn, day),
-                "next_action": (
+                "settlement": settlement,
+                "claims": claims,
+                "reward": reward,
+                "next_action": self._day_review_guidance(
+                    settlement, claims, reward
+                )
+                or (
                     "The day is frozen; no further input can change it."
                     if evaluation is not None
                     else "Check in before local midnight."

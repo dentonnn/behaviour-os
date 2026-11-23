@@ -37,6 +37,7 @@ def port(chain_env) -> AnvilChainPort:
         deployer_key=deployer_key,
         abi=abi,
         bytecode=bytecode,
+        confirmations=1,
     )
 
 
@@ -151,7 +152,7 @@ def test_unknown_round_fails_and_repeated_settlement_returns_first_result(port):
     assert port.pot_wei() == "100"
 
 
-def test_settlement_stop_is_reported_when_no_action_was_recorded(port, chain_env):
+def test_fresh_port_reconciles_an_existing_settlement_from_chain(port, chain_env):
     url, _, _ = chain_env
     port.send_deposit(1, 100)
     first = port.settle("settle:1", 1, "MISS")
@@ -164,11 +165,12 @@ def test_settlement_stop_is_reported_when_no_action_was_recorded(port, chain_env
         settler_key=ANVIL_ACCOUNTS[1][1],
         payee=ANVIL_ACCOUNTS[0][0],
         abi=port.abi,
+        confirmations=1,
     )
     repeated = fresh.settle("settle:fresh", 1, "MISS")
-    assert repeated["state"] == "FAILED"
-    assert repeated["reason"] == "ALREADY_SETTLED"
-    assert port.pot_wei() == "100"
+    assert repeated["state"] == "CONFIRMED"
+    assert repeated["reason"] == "RECONCILED_EXISTING"
+    assert repeated["tx_hash"] == first["tx_hash"]
 
 
 def test_claim_rejects_a_wrong_payee_before_sending(port):

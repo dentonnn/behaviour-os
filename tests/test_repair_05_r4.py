@@ -57,10 +57,10 @@ class DelayedReplayPort(AnvilChainPort):
                 )
         return super()._serialized_region(operation_key)
 
-    def _send(self, *args, **kwargs):
+    def _prepare_and_send(self, *args, **kwargs):
         with self._send_count_lock:
             self.send_calls += 1
-        return super()._send(*args, **kwargs)
+        return super()._prepare_and_send(*args, **kwargs)
 
 
 def _deploy(url, abi, bytecode) -> DelayedReplayPort:
@@ -76,6 +76,7 @@ def _deploy(url, abi, bytecode) -> DelayedReplayPort:
         deployer_key=deployer_key,
         abi=abi,
         bytecode=bytecode,
+        confirmations=1,
     )
     return DelayedReplayPort(
         rpc_url=url,
@@ -84,6 +85,7 @@ def _deploy(url, abi, bytecode) -> DelayedReplayPort:
         settler_key=settler_key,
         payee=depositor,
         abi=abi,
+        confirmations=1,
     )
 
 
@@ -95,6 +97,7 @@ def _fresh_port(url: str, source: AnvilChainPort) -> AnvilChainPort:
         settler_key=ANVIL_ACCOUNTS[1][1],
         payee=ANVIL_ACCOUNTS[0][0],
         abi=source.abi,
+        confirmations=1,
     )
 
 
@@ -331,18 +334,20 @@ def test_in_flight_settle_replay_under_a_second_key_returns_the_existing_record(
     assert port.pot_wei() == "5"
 
 
-def test_cross_key_replay_on_a_fresh_port_still_reports_the_chain_stop(
+def test_cross_key_replay_on_a_fresh_port_reconciles_the_chain_stop(
     chain_env,
 ):
-    """A replay with no recorded action keeps the honest typed stop state."""
+    """A replay with no recorded action reconciles the on-chain settlement."""
     url, abi, bytecode = chain_env
     port = _deploy(url, abi, bytecode)
     _await_receipt(url, port.send_deposit(1, 5))
-    assert port.settle("settle:1", 1, "MISS")["state"] == "CONFIRMED"
+    first = port.settle("settle:1", 1, "MISS")
+    assert first["state"] == "CONFIRMED"
 
     fresh = _fresh_port(url, port)
 
     repeated = fresh.settle("settle:fresh", 1, "MISS")
-    assert repeated["state"] == "FAILED"
-    assert repeated["reason"] == "ALREADY_SETTLED"
+    assert repeated["state"] == "CONFIRMED"
+    assert repeated["reason"] == "RECONCILED_EXISTING"
+    assert repeated["tx_hash"] == first["tx_hash"]
     assert port.pot_wei() == "5"

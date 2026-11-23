@@ -43,6 +43,7 @@ def _deploy(url, abi, bytecode, port_cls, state_path):
         abi=abi,
         bytecode=bytecode,
         state_path=state_path,
+        confirmations=1,
     )
     return port_cls(
         rpc_url=url,
@@ -52,6 +53,7 @@ def _deploy(url, abi, bytecode, port_cls, state_path):
         payee=depositor,
         abi=abi,
         state_path=state_path,
+        confirmations=1,
     )
 
 
@@ -106,14 +108,30 @@ class InstrumentedLock:
     def __init__(self, signal: RaceSignal) -> None:
         self._lock = threading.Lock()
         self._signal = signal
+        self._owner: int | None = None
+        self._depth = 0
+        self._owner_guard = threading.Lock()
 
     def __enter__(self):
+        me = threading.get_ident()
+        with self._owner_guard:
+            if self._owner == me:
+                self._depth += 1
+                return self
         if not self._lock.acquire(blocking=False):
             self._signal.note_lock_wait()
             self._lock.acquire()
+        with self._owner_guard:
+            self._owner = me
+            self._depth = 1
         return self
 
     def __exit__(self, *exc) -> bool:
+        with self._owner_guard:
+            self._depth -= 1
+            if self._depth > 0:
+                return False
+            self._owner = None
         self._lock.release()
         return False
 
@@ -152,7 +170,7 @@ class CoordinatedPort(AnvilChainPort):
         with self._send_count_lock:
             self.send_calls = 0
 
-    def _send(self, *args, **kwargs):
+    def _prepare_and_send(self, *args, **kwargs):
         with self._send_count_lock:
             self.send_calls += 1
             first = self.send_calls == 1
@@ -165,7 +183,7 @@ class CoordinatedPort(AnvilChainPort):
                     "release_inflight.wait timed out after "
                     f"{WAIT}s: the coordinated in-flight send never resumed"
                 )
-        return super()._send(*args, **kwargs)
+        return super()._prepare_and_send(*args, **kwargs)
 
     def _identity_mismatch(self):
         if threading.current_thread() is self._replay_thread:

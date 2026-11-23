@@ -73,6 +73,7 @@ def _deploy(url, abi, bytecode) -> DelayedReceiptPort:
         deployer_key=deployer_key,
         abi=abi,
         bytecode=bytecode,
+        confirmations=1,
     )
     return DelayedReceiptPort(
         rpc_url=url,
@@ -81,6 +82,7 @@ def _deploy(url, abi, bytecode) -> DelayedReceiptPort:
         settler_key=settler_key,
         payee=depositor,
         abi=abi,
+        confirmations=1,
     )
 
 

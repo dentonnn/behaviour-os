@@ -14,10 +14,24 @@ def utc_iso(instant: datetime) -> str:
     return utc.isoformat(timespec="microseconds").replace("+00:00", "Z")
 
 
+def parse_timestamp(value: str) -> datetime:
+    """Parse a stored timestamp of any supported precision or offset.
+
+    Legacy rows may carry microsecond precision, seconds precision or a local
+    offset. A naive value is treated as UTC so ordering never depends on the
+    host's current timezone.
+    """
+    text = str(value).strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    instant = datetime.fromisoformat(text)
+    if instant.tzinfo is None:
+        instant = instant.replace(tzinfo=UTC)
+    return instant.astimezone(UTC)
+
+
 def parse_utc(value: str) -> datetime:
-    if value.endswith("Z"):
-        value = value[:-1] + "+00:00"
-    return datetime.fromisoformat(value).astimezone(UTC)
+    return parse_timestamp(value)
 
 
 def local_date_of(instant: datetime) -> date:
