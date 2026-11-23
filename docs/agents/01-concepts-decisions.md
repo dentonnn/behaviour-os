@@ -336,6 +336,18 @@ delivered for Denton's review (`02-concept-revision-v1.md`).
   decision ready to integrate. Candidate `fc5fbcf` on
   `ticket/06-local-chain-recovery` holds for Denton's merge word.
 
+- **D36 — ticket 06 integrated (Gate B receipt).** Denton's word:
+  "merge and go" (chat, 2026-11-20). main @ ce76d1c merges
+  `ticket/06-local-chain-recovery` (fc5fbcf) — clean merge, pushed and
+  readback-verified. Coordinator fresh verification on merged main:
+  forge 26 (4 invariants) + pytest 1045 passed / 390 skipped, both exit
+  0. The MVP core (tickets 01–06) is complete on main: the daily loop,
+  multiday consequences, trustworthy COROS ingestion, the verified
+  vault, the seven-day reward, and hardened one-consequence recovery
+  through a single decision core. Ticket 07 (Base Sepolia wiring
+  preparation) dispatches immediately; operator gates (settler funding,
+  deposit wallet, deployment, real signing) remain BLOCKED by design.
+
 - **D30 — O1 freshness probe resolved (negative).** Coordinator probe
   2026-11-19 (live `coros_queryDevices` via the Mac's authenticated MCP;
   fixture `queryDevices-20261119.json` in the orchestration workspace,
